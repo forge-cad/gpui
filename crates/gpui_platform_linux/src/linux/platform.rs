@@ -301,20 +301,16 @@ pub(crate) struct LinuxPlatform {
     /// Taken by the connection made when `run` starts.
     startup_environment: RefCell<Option<StartupEnvironment>>,
     /// A requested switch waiting for the event loop to apply it.
-    pending_mode: RefCell<Option<WindowingRequest>>,
+    pending_mode: RefCell<Option<(WindowingRequest, StartupEnvironment)>>,
     transition_waiter: RefCell<Option<oneshot::Sender<anyhow::Result<()>>>>,
 }
 
-/// What a Wayland connection made at startup may use from this process's environment.
-///
-/// Both are taken from the environment when the platform is created, before it starts any
-/// threads, and are only meaningful for the connection made then.
+/// Optional Wayland connection inputs from process startup or an explicit attachment request.
 #[derive(Default)]
 struct StartupEnvironment {
     #[cfg(feature = "wayland")]
     activation_token: Option<String>,
-    /// The socket `WAYLAND_SOCKET` names: a connection to the compositor that the process which
-    /// started us already opened.
+    /// A connection opened by the process that started us or supplied by the attaching app.
     #[cfg(feature = "wayland")]
     wayland_socket: Option<std::os::unix::net::UnixStream>,
 }
@@ -474,8 +470,12 @@ impl LinuxPlatform {
     /// Runs between event-loop iterations, so no event source is mid-dispatch when the
     /// connection's sources are added or removed.
     fn apply_pending_mode(&self) {
-        let Some(mode) = self.pending_mode.borrow().clone() else {
-            return;
+        let (mode, startup) = {
+            let mut pending = self.pending_mode.borrow_mut();
+            let Some((mode, startup)) = pending.as_mut() else {
+                return;
+            };
+            (mode.clone(), std::mem::take(startup))
         };
         // `request_mode` rejects open windows, but one can be opened before this runs.
         let result = if self.connection.borrow().has_windows() {
@@ -489,9 +489,7 @@ impl LinuxPlatform {
                 WindowingRequest::Windowed(environment) => {
                     select_backend(self.allowed_modes, &environment)
                         .context("the environment names no allowed Wayland or X11 display server")
-                        .and_then(|backend| {
-                            self.connect(backend, &environment, StartupEnvironment::default())
-                        })
+                        .and_then(|backend| self.connect(backend, &environment, startup))
                         .map(|connection| self.replace_connection(connection))
                 }
             }
@@ -503,7 +501,11 @@ impl LinuxPlatform {
     }
 
     /// Validates a requested switch, then leaves it for the event loop to apply.
-    fn request_mode(&self, mode: WindowingRequest) -> Task<anyhow::Result<()>> {
+    fn request_mode(
+        &self,
+        mode: WindowingRequest,
+        startup: StartupEnvironment,
+    ) -> Task<anyhow::Result<()>> {
         if self.pending_mode.borrow().is_some() {
             return Task::ready(Err(anyhow!(
                 "a display mode transition is already in progress"
@@ -540,7 +542,7 @@ impl LinuxPlatform {
         }
         let (sender, receiver) = oneshot::channel();
         self.transition_waiter.borrow_mut().replace(sender);
-        *self.pending_mode.borrow_mut() = Some(mode);
+        *self.pending_mode.borrow_mut() = Some((mode, startup));
         // The wakeup persists until the loop next polls, so a request made before `run` starts is
         // applied after its first iteration.
         self.common.borrow().signal.wakeup();
@@ -688,7 +690,28 @@ impl Platform for LinuxPlatform {
     }
 
     fn request_windowing(&self, request: WindowingRequest) -> Task<anyhow::Result<()>> {
-        self.request_mode(request)
+        self.request_mode(request, StartupEnvironment::default())
+    }
+
+    #[cfg(feature = "wayland")]
+    fn request_windowing_with_wayland_socket(
+        &self,
+        environment: GraphicalEnvironment,
+        socket: std::os::unix::net::UnixStream,
+    ) -> Task<anyhow::Result<()>> {
+        if !matches!(
+            select_backend(self.allowed_modes, &environment),
+            Some(Backend::Wayland)
+        ) {
+            return Task::ready(Err(anyhow!("the environment does not select Wayland")));
+        }
+        self.request_mode(
+            WindowingRequest::Windowed(environment),
+            StartupEnvironment {
+                wayland_socket: Some(socket),
+                activation_token: None,
+            },
+        )
     }
 
     fn compositor_name(&self) -> &'static str {

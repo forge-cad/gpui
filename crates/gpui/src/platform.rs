@@ -411,6 +411,17 @@ pub trait Platform: 'static {
             "this platform cannot switch between headless and windowed modes"
         )))
     }
+    /// Switches to Wayland using an already connected stream.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn request_windowing_with_wayland_socket(
+        &self,
+        _environment: GraphicalEnvironment,
+        _socket: std::os::unix::net::UnixStream,
+    ) -> Task<anyhow::Result<()>> {
+        Task::ready(Err(anyhow::anyhow!(
+            "this platform cannot attach to a connected Wayland socket"
+        )))
+    }
     fn restart(&self, binary_path: Option<PathBuf>, arguments: Vec<OsString>);
     fn activate(&self, ignoring_other_apps: bool);
     /// Sets the initial or current activation policy. Has no effect outside macOS.
