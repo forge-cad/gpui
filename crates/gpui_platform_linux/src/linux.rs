@@ -1,7 +1,11 @@
 mod dispatcher;
 mod display_connection;
 mod headless;
+#[cfg(any(feature = "wayland", feature = "x11"))]
+mod initial_display;
 mod keyboard;
+#[cfg(target_os = "linux")]
+mod pinned_display_socket;
 mod platform;
 #[cfg(any(feature = "wayland", feature = "x11"))]
 mod power;
@@ -20,6 +24,8 @@ pub use dispatcher::*;
 pub(crate) use display_connection::{Backend, DisplayConnection, select_backend};
 pub(crate) use headless::*;
 pub(crate) use keyboard::*;
+#[cfg(target_os = "linux")]
+pub use pinned_display_socket::connect_pinned_display_socket;
 pub(crate) use platform::*;
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) use text_system::*;
@@ -38,10 +44,27 @@ use gpui::WindowingModes;
 /// headless when it names none, and can switch between those modes later. A headless platform
 /// stays headless.
 pub fn current_platform(headless: bool) -> Rc<dyn gpui::Platform> {
+    linux_platform(default_windowing_modes(headless))
+}
+
+/// Creates the default platform without consuming a startup Wayland socket or activation token.
+/// This constructor leaves the process environment untouched.
+pub fn current_platform_without_wayland_inheritance(headless: bool) -> Rc<dyn gpui::Platform> {
+    linux_platform_without_wayland_inheritance(default_windowing_modes(headless))
+}
+
+/// Creates a platform with explicit allowed modes and leaves the process environment untouched.
+pub fn linux_platform_without_wayland_inheritance(
+    allowed_modes: WindowingModes,
+) -> Rc<dyn gpui::Platform> {
+    Rc::new(LinuxPlatform::without_startup_environment(allowed_modes))
+}
+
+fn default_windowing_modes(headless: bool) -> WindowingModes {
     if headless || std::env::var_os("GPUI_HEADLESS").is_some() {
-        linux_platform(WindowingModes::HEADLESS)
+        WindowingModes::HEADLESS
     } else {
-        linux_platform(WindowingModes::all())
+        WindowingModes::all()
     }
 }
 

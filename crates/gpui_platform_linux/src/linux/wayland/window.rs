@@ -4,19 +4,19 @@ use std::{
     ops::Range,
     ptr::NonNull,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Instant,
 };
 
 use calloop::ping::Ping;
-use futures::channel::oneshot::Receiver;
+use futures::channel::oneshot::{self, Receiver};
 use gpui_util::collections::FxHashMap;
 
 use raw_window_handle as rwh;
 use wayland_backend::client::ObjectId;
 use wayland_client::WEnum;
 use wayland_client::{
-    Proxy,
+    Connection, Proxy,
     protocol::{wl_callback, wl_output, wl_seat, wl_surface},
 };
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1;
@@ -33,13 +33,17 @@ use wayland_protocols::{
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
+use crate::linux::initial_display::InitialDisplay;
 use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
-use crate::linux::{Globals, Output, PendingActivation, WaylandClientStatePtr, get_window};
+use crate::linux::{
+    ActivationReply, Globals, Output, PendingActivation, WaylandClientStatePtr, get_window,
+    queue_activation_sync,
+};
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
     FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling, WindowAppearance,
+    PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Task, Tiling, WindowAppearance,
     WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls, WindowDecorations,
     WindowKind, WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
@@ -130,6 +134,7 @@ pub struct WaylandWindowState {
     background_appearance: WindowBackgroundAppearance,
     fullscreen: bool,
     maximized: bool,
+    initial_display: InitialDisplay,
     /// `Hidden` while the `xdg_toplevel` `suspended` state (xdg-shell v6) is set.
     visibility: WindowVisibility,
     tiling: Tiling,
@@ -635,6 +640,7 @@ impl WaylandWindowState {
             background_appearance: WindowBackgroundAppearance::Opaque,
             fullscreen: false,
             maximized: false,
+            initial_display: InitialDisplay::new(),
             visibility: WindowVisibility::Visible,
             tiling: Tiling::default(),
             window_bounds: bounds,
@@ -785,6 +791,7 @@ impl Drop for WaylandWindow {
         self.0.frame_loop.set(FrameLoop::Parked);
 
         let mut state = self.0.state.borrow_mut();
+        state.initial_display.cancel();
         let surface_id = state.surface.id();
 
         if let Some(parent) = state.parent.as_ref() {
@@ -844,6 +851,35 @@ impl WaylandWindow {
 
     fn borrow_mut(&self) -> RefMut<'_, WaylandWindowState> {
         self.0.state.borrow_mut()
+    }
+
+    fn request_activation_token(
+        &self,
+        reply: &mut Option<ActivationReply>,
+        can_activate: Option<gpui::ActivationCheck>,
+    ) {
+        let state = self.borrow();
+        let (Some(activation), Some(app_id)) = (&state.globals.activation, state.app_id.clone())
+        else {
+            return;
+        };
+        let token = activation.get_activation_token(
+            &state.globals.qh,
+            PendingActivation::Window {
+                surface: state.surface.id(),
+                reply: Mutex::new(reply.take()),
+                can_activate,
+            },
+        );
+        token.set_app_id(app_id);
+        // KWin and Mutter may draw attention and end launch feedback even without a recent press.
+        if let Some(context) = state.client.activation_context() {
+            token.set_serial(context.serial.as_raw(), &state.globals.seat);
+            token.set_surface(&context.requesting_surface);
+        } else {
+            token.set_surface(&state.surface);
+        }
+        token.commit();
     }
 
     pub fn new(
@@ -1198,6 +1234,7 @@ impl WaylandWindowStatePtr {
             update_window(state);
             if initial_configure {
                 self.frame(None, FrameRequestSource::NativeCallback);
+                self.state.borrow_mut().initial_display.complete();
             } else {
                 self.request_redraw();
             }
@@ -1909,25 +1946,67 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn activate(&self) {
-        let state = self.borrow();
-        if let (Some(activation), Some(app_id)) = (&state.globals.activation, state.app_id.clone())
-        {
-            let token = activation.get_activation_token(
-                &state.globals.qh,
-                PendingActivation::Window(state.surface.id()),
-            );
-            token.set_app_id(app_id);
-            // Without a recent press the compositor won't grant focus, but still request a
-            // token: KWin and Mutter mark the window as demanding attention and end their
-            // launch feedback once the token is passed to `activate`.
-            if let Some(context) = state.client.activation_context() {
-                token.set_serial(context.serial.as_raw(), &state.globals.seat);
-                token.set_surface(&context.requesting_surface);
-            } else {
-                token.set_surface(&state.surface);
-            }
-            token.commit();
+        self.request_activation_token(&mut None, None);
+    }
+
+    fn activate_checked(
+        &self,
+        token: Option<&str>,
+        can_activate: gpui::ActivationCheck,
+    ) -> Task<anyhow::Result<()>> {
+        let Some(backend) = self.borrow().surface.backend().upgrade() else {
+            return Task::ready(Err(anyhow::anyhow!("Wayland connection is closed")));
+        };
+        if !can_activate() {
+            return Task::ready(Err(anyhow::anyhow!("window activation request expired")));
         }
+        let (reply, confirmed) = oneshot::channel();
+        let connection = Connection::from_backend(backend);
+        let check_focus = if token.is_some_and(|token| self.activate_with_token(token)) {
+            let state = self.borrow();
+            queue_activation_sync(&connection, &state.globals.qh, reply);
+            None
+        } else {
+            let mut reply = Some(reply);
+            self.request_activation_token(&mut reply, Some(can_activate.clone()));
+            reply.map(|reply| {
+                // Check focus after the compositor has processed earlier requests and events.
+                queue_activation_sync(&connection, &self.borrow().globals.qh, reply);
+                Rc::downgrade(&self.0.state)
+            })
+        };
+        self.borrow().globals.executor.spawn(async move {
+            confirmed
+                .await
+                .map_err(|_| anyhow::anyhow!("Wayland activation confirmation was dropped"))??;
+            if let Some(state) = check_focus {
+                anyhow::ensure!(can_activate(), "window activation request expired");
+                if !state.upgrade().is_some_and(|state| state.borrow().active) {
+                    return Err(gpui::ActivationUnavailable(
+                        "Wayland window activation is unavailable",
+                    )
+                    .into());
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn wait_for_initial_display(&self) -> Task<anyhow::Result<()>> {
+        let state = self.borrow();
+        state.globals.executor.spawn(state.initial_display.wait())
+    }
+
+    fn activate_with_token(&self, token: &str) -> bool {
+        if token.is_empty() || token.contains('\0') {
+            return false;
+        }
+        let state = self.borrow();
+        let Some(activation) = state.globals.activation.as_ref() else {
+            return false;
+        };
+        activation.activate(token.to_owned(), &state.surface);
+        true
     }
 
     fn request_attention(&self) {}

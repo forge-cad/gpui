@@ -19,6 +19,7 @@ use std::{
     ops::Deref,
     path::PathBuf,
     rc::{Rc, Weak},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -46,6 +47,7 @@ use super::{
     ButtonOrScroll, ScrollDirection, X11Display, X11WindowStatePtr, XcbAtoms, XimCallbackEvent,
     XimHandler, button_or_scroll_from_event_detail, check_reply,
     clipboard::{self, Clipboard},
+    endpoint::{ConnectedX11Endpoint, X11Endpoint, X11SocketIdentity},
     get_reply, get_valuator_axis_index, handle_connection_error, modifiers_from_state,
     pressed_button_from_mask, xcb_flush,
 };
@@ -190,6 +192,7 @@ pub struct X11ClientState {
     registrations: Vec<RegistrationToken>,
     /// The environment this connection was made in, without its activation token.
     graphical_environment: GraphicalEnvironment,
+    filesystem_socket: Option<X11SocketIdentity>,
 
     pub(crate) last_click: Instant,
     pub(crate) last_mouse_button: Option<MouseButton>,
@@ -371,17 +374,22 @@ impl X11Connection {
         handle: LoopHandle<'static, ()>,
         common: Rc<RefCell<LinuxCommon>>,
         environment: &GraphicalEnvironment,
+        #[cfg(target_os = "linux")] socket: Option<(Arc<std::fs::File>, u32)>,
+        #[cfg(target_os = "freebsd")] socket: Option<(std::path::PathBuf, Arc<std::fs::File>, u32)>,
     ) -> anyhow::Result<Self> {
         let display = environment
             .x11_display
             .as_ref()
             .filter(|display| !display.is_empty())
-            .context("DISPLAY is not set")?
-            .to_str()
-            .context("DISPLAY is not valid UTF-8")?;
-        let display_name =
-            std::ffi::CString::new(display).context("X display name contains a NUL byte")?;
-        let (xcb_connection, x_root_index) = XCBConnection::connect(Some(&display_name))
+            .context("DISPLAY is not set")?;
+        let endpoint = X11Endpoint::new(display, socket)?;
+        let ConnectedX11Endpoint {
+            connection: xcb_connection,
+            screen: x_root_index,
+            clipboard,
+            filesystem_socket,
+        } = endpoint
+            .connect_for_attachment()
             .with_context(|| format!("failed to connect to X server {display:?}"))?;
         xcb_connection.prefetch_extension_information(xkb::X11_EXTENSION_NAME)?;
         xcb_connection.prefetch_extension_information(randr::X11_EXTENSION_NAME)?;
@@ -485,7 +493,7 @@ impl X11Connection {
             .reply()
             .context("Failed to initialize cursor theme handler")?;
 
-        let clipboard = Clipboard::new(display).context("Failed to initialize clipboard")?;
+        let clipboard = Clipboard::new(clipboard).context("Failed to initialize clipboard")?;
 
         let screen = &xcb_connection.setup().roots[x_root_index];
         let compositor_gpu = detect_compositor_gpu(&xcb_connection, screen);
@@ -508,6 +516,7 @@ impl X11Connection {
                     activation_token: None,
                     ..environment.clone()
                 },
+                filesystem_socket,
                 modifiers: Modifiers::default(),
                 capslock: Capslock::default(),
                 last_modifiers_changed_event: Modifiers::default(),
@@ -653,6 +662,14 @@ impl X11Client {
 
     pub(crate) fn graphical_environment(&self) -> GraphicalEnvironment {
         self.0.borrow().graphical_environment.clone()
+    }
+
+    pub(crate) fn x11_display_socket_is_current(&self) -> bool {
+        self.0
+            .borrow()
+            .filesystem_socket
+            .as_ref()
+            .is_none_or(X11SocketIdentity::is_current)
     }
 
     pub fn process_x11_events(
@@ -898,6 +915,7 @@ impl X11Client {
                 let mut state = self.0.borrow_mut();
                 if let Some(window_ref) = state.windows.get_mut(&event.window) {
                     window_ref.is_mapped = true;
+                    window_ref.mark_initially_mapped();
                 }
                 handle_visibility_changed(state, event.window);
             }
@@ -2355,28 +2373,47 @@ fn check_gtk_frame_extents_supported(
     atoms: &XcbAtoms,
     root: xproto::Window,
 ) -> bool {
-    let Some(supported_atoms) = get_reply(
-        || "Failed to get _NET_SUPPORTED",
-        xcb_connection.get_property(
-            false,
-            root,
-            atoms._NET_SUPPORTED,
-            xproto::AtomEnum::ATOM,
-            0,
-            1024,
-        ),
-    )
-    .log_with_level(Level::Debug) else {
-        return false;
-    };
+    wm_supports_atom(xcb_connection, atoms, root, atoms._GTK_FRAME_EXTENTS)
+        .log_with_level(Level::Debug)
+        .unwrap_or(false)
+}
 
-    let supported_atom_ids: Vec<u32> = supported_atoms
-        .value
-        .chunks_exact(4)
-        .filter_map(|chunk| chunk.try_into().ok().map(u32::from_ne_bytes))
-        .collect();
-
-    supported_atom_ids.contains(&atoms._GTK_FRAME_EXTENTS)
+pub(super) fn wm_supports_atom(
+    xcb_connection: &XCBConnection,
+    atoms: &XcbAtoms,
+    root: xproto::Window,
+    atom: xproto::Atom,
+) -> anyhow::Result<bool> {
+    const ATOMS_PER_PAGE: u32 = 1024;
+    let mut offset = 0u32;
+    loop {
+        let page = get_reply(
+            || "Failed to get _NET_SUPPORTED",
+            xcb_connection.get_property(
+                false,
+                root,
+                atoms._NET_SUPPORTED,
+                xproto::AtomEnum::ATOM,
+                offset,
+                ATOMS_PER_PAGE,
+            ),
+        )?;
+        if page.type_ != u32::from(xproto::AtomEnum::ATOM) {
+            return Ok(false);
+        }
+        let Some(mut ids) = page.value32() else {
+            return Ok(false);
+        };
+        if ids.any(|id| id == atom) {
+            return Ok(true);
+        }
+        if page.bytes_after == 0 || page.value_len == 0 {
+            return Ok(false);
+        }
+        offset = offset
+            .checked_add(page.value_len)
+            .context("_NET_SUPPORTED offset is too large")?;
+    }
 }
 
 fn xdnd_is_atom_supported(atom: u32, atoms: &XcbAtoms) -> bool {

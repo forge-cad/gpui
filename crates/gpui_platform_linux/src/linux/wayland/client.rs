@@ -8,6 +8,7 @@ use std::{
     },
     path::PathBuf,
     rc::{Rc, Weak},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -20,6 +21,7 @@ use calloop::{
 };
 use calloop_wayland_source::WaylandSource;
 use filedescriptor::Pipe;
+use futures::channel::oneshot;
 use gpui_util::{ResultExt as _, collections::FxHashMap};
 use http_client::Url;
 use smallvec::SmallVec;
@@ -557,7 +559,42 @@ pub(crate) enum PendingActivation {
     /// Path to open in the file explorer.
     Path(PathBuf),
     /// A window from ourselves to raise.
-    Window(ObjectId),
+    Window {
+        surface: ObjectId,
+        reply: Mutex<Option<ActivationReply>>,
+        can_activate: Option<gpui::ActivationCheck>,
+    },
+}
+
+pub(crate) type ActivationReply = oneshot::Sender<anyhow::Result<()>>;
+
+struct ActivationSync(Mutex<Option<ActivationReply>>);
+
+pub(crate) fn queue_activation_sync(
+    connection: &Connection,
+    qh: &QueueHandle<WaylandClientStatePtr>,
+    reply: ActivationReply,
+) {
+    connection
+        .display()
+        .sync(qh, ActivationSync(Mutex::new(Some(reply))));
+}
+
+impl Dispatch<WlCallback, ActivationSync> for WaylandClientStatePtr {
+    fn event(
+        _: &mut Self,
+        _: &WlCallback,
+        event: wl_callback::Event,
+        sync: &ActivationSync,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event
+            && let Some(reply) = sync.0.lock().unwrap().take()
+        {
+            let _ = reply.send(Ok(()));
+        }
+    }
 }
 
 impl WaylandClientState {
@@ -1034,7 +1071,13 @@ impl WaylandConnection {
             Ok(())
         })?;
 
-        let compositor_gpu = detect_compositor_gpu();
+        let dmabuf_probe = globals
+            .bind::<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, _, _>(&qh, 4..=4, ())
+            .ok()
+            .map(|dmabuf| {
+                let feedback = dmabuf.get_default_feedback(&qh, ());
+                (dmabuf, feedback)
+            });
         let gpu_context = Rc::new(RefCell::new(None));
 
         let (frame_ping, frame_ping_source) =
@@ -1067,7 +1110,7 @@ impl WaylandConnection {
             serial_tracker: SerialTracker::new(),
             globals,
             gpu_context,
-            compositor_gpu,
+            compositor_gpu: None,
             wl_seat: seat,
             wl_pointer: None,
             wl_keyboard: None,
@@ -1223,13 +1266,15 @@ impl WaylandConnection {
             "failed to register desktop portal source",
         )?;
 
-        // Receive the outputs' descriptions now, so displays are known before
-        // the app's first windows open.
+        // Collect the outputs and GPU hint before the app's first windows open.
         let mut pointer = pointer;
         event_queue
             .roundtrip(&mut pointer)
-            .context("failed to receive initial Wayland state")
-            .log_err();
+            .context("failed to receive initial Wayland state")?;
+        if let Some((dmabuf, feedback)) = dmabuf_probe {
+            feedback.destroy();
+            dmabuf.destroy();
+        }
 
         client.register_source(
             handle.insert_source(WaylandSource::new(conn, event_queue), {
@@ -1548,68 +1593,26 @@ impl WaylandConnection {
     }
 }
 
-struct DmabufProbeState {
-    device: Option<u64>,
-}
+delegate_noop!(WaylandClientStatePtr: ignore zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1);
 
-impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for DmabufProbeState {
+impl Dispatch<zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1, ()>
+    for WaylandClientStatePtr
+{
     fn event(
-        _: &mut Self,
-        _: &wl_registry::WlRegistry,
-        _: wl_registry::Event,
-        _: &GlobalListContents,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, ()> for DmabufProbeState {
-    fn event(
-        _: &mut Self,
-        _: &zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
-        _: zwp_linux_dmabuf_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1, ()> for DmabufProbeState {
-    fn event(
-        state: &mut Self,
+        this: &mut Self,
         _: &zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1,
         event: zwp_linux_dmabuf_feedback_v1::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let zwp_linux_dmabuf_feedback_v1::Event::MainDevice { device } = event {
-            if let Ok(bytes) = <[u8; 8]>::try_from(device.as_slice()) {
-                state.device = Some(u64::from_ne_bytes(bytes));
-            }
+        if let zwp_linux_dmabuf_feedback_v1::Event::MainDevice { device } = event
+            && let Ok(bytes) = <[u8; 8]>::try_from(device.as_slice())
+        {
+            this.get_client().borrow_mut().compositor_gpu =
+                crate::linux::compositor_gpu_hint_from_dev_t(u64::from_ne_bytes(bytes));
         }
     }
-}
-
-fn detect_compositor_gpu() -> Option<CompositorGpuHint> {
-    let connection = Connection::connect_to_env().ok()?;
-    let (globals, mut event_queue) = registry_queue_init::<DmabufProbeState>(&connection).ok()?;
-    let queue_handle = event_queue.handle();
-
-    let dmabuf: zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1 =
-        globals.bind(&queue_handle, 4..=4, ()).ok()?;
-    let feedback = dmabuf.get_default_feedback(&queue_handle, ());
-
-    let mut state = DmabufProbeState { device: None };
-
-    event_queue.roundtrip(&mut state).ok()?;
-
-    feedback.destroy();
-    dmabuf.destroy();
-
-    crate::linux::compositor_gpu_hint_from_dev_t(state.device?)
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStatePtr {
@@ -1936,8 +1939,8 @@ impl Dispatch<xdg_activation_token_v1::XdgActivationTokenV1, PendingActivation>
         token: &xdg_activation_token_v1::XdgActivationTokenV1,
         event: <xdg_activation_token_v1::XdgActivationTokenV1 as Proxy>::Event,
         pending_activation: &PendingActivation,
-        _: &Connection,
-        _: &QueueHandle<Self>,
+        connection: &Connection,
+        qh: &QueueHandle<Self>,
     ) {
         let client = this.get_client();
         let mut state = client.borrow_mut();
@@ -1952,12 +1955,32 @@ impl Dispatch<xdg_activation_token_v1::XdgActivationTokenV1, PendingActivation>
                 PendingActivation::Path(path) => {
                     reveal_path_internal(executor, path.clone(), Some(token), environment)
                 }
-                PendingActivation::Window(window) => {
+                PendingActivation::Window {
+                    surface,
+                    reply,
+                    can_activate,
+                } => {
+                    let reply = reply.lock().unwrap().take();
                     let activation = state.globals.activation.clone();
-                    if let (Some(window), Some(activation)) =
-                        (get_window(&mut state, window), activation)
+                    let result = if let (Some(window), Some(activation)) =
+                        (get_window(&mut state, surface), activation)
                     {
-                        activation.activate(token, &window.surface());
+                        if can_activate.as_ref().is_none_or(|check| check()) {
+                            activation.activate(token, &window.surface());
+                            Ok(())
+                        } else {
+                            Err(anyhow::anyhow!("window activation request expired"))
+                        }
+                    } else {
+                        Err(anyhow::anyhow!("Wayland window closed before activation"))
+                    };
+                    if let Some(reply) = reply {
+                        match result {
+                            Ok(()) => queue_activation_sync(connection, qh, reply),
+                            Err(error) => {
+                                let _ = reply.send(Err(error));
+                            }
+                        }
                     }
                 }
             }

@@ -301,22 +301,24 @@ pub(crate) struct LinuxPlatform {
     /// Taken by the connection made when `run` starts.
     startup_environment: RefCell<Option<StartupEnvironment>>,
     /// A requested switch waiting for the event loop to apply it.
-    pending_mode: RefCell<Option<WindowingRequest>>,
+    pending_mode: RefCell<Option<(WindowingRequest, StartupEnvironment)>>,
     transition_waiter: RefCell<Option<oneshot::Sender<anyhow::Result<()>>>>,
 }
 
-/// What a Wayland connection made at startup may use from this process's environment.
-///
-/// Both are taken from the environment when the platform is created, before it starts any
-/// threads, and are only meaningful for the connection made then.
+/// Inputs for establishing a Wayland connection, sourced from the startup environment
+/// or supplied by a caller attaching later.
 #[derive(Default)]
 struct StartupEnvironment {
     #[cfg(feature = "wayland")]
     activation_token: Option<String>,
-    /// The socket `WAYLAND_SOCKET` names: a connection to the compositor that the process which
-    /// started us already opened.
+    /// A connection the process which started us already opened or the caller supplied.
     #[cfg(feature = "wayland")]
     wayland_socket: Option<std::os::unix::net::UnixStream>,
+    /// A pathname socket pinned by a caller attaching to an X11 display.
+    #[cfg(all(target_os = "linux", feature = "x11"))]
+    x11_socket: Option<(Arc<File>, u32)>,
+    #[cfg(all(target_os = "freebsd", feature = "x11"))]
+    x11_socket: Option<(PathBuf, Arc<File>, u32)>,
 }
 
 impl LinuxPlatform {
@@ -327,7 +329,20 @@ impl LinuxPlatform {
             activation_token: crate::linux::take_startup_activation_token_from_environment(),
             #[cfg(feature = "wayland")]
             wayland_socket: crate::linux::take_wayland_socket_from_environment(),
+            #[cfg(feature = "x11")]
+            x11_socket: None,
         };
+        Self::with_startup_environment(allowed_modes, startup)
+    }
+
+    pub(super) fn without_startup_environment(allowed_modes: WindowingModes) -> Self {
+        Self::with_startup_environment(allowed_modes, StartupEnvironment::default())
+    }
+
+    fn with_startup_environment(
+        allowed_modes: WindowingModes,
+        startup: StartupEnvironment,
+    ) -> Self {
         let event_loop = EventLoop::try_new().expect("failed to create Linux event loop");
         let (common, main_receiver, power_receiver) = LinuxCommon::new(event_loop.get_signal());
         let common = Rc::new(RefCell::new(common));
@@ -394,12 +409,12 @@ impl LinuxPlatform {
 
     /// Connects to the display server `backend` in `environment`.
     ///
-    /// `startup` is only given for the connection made when the platform is created.
+    /// `startup` carries any caller-supplied socket or inherited Wayland activation token.
     #[cfg_attr(
         not(feature = "wayland"),
         allow(
             unused_variables,
-            reason = "only Wayland uses the startup environment, and without a display backend \
+            reason = "only Wayland and X11 use the startup environment, and without a display backend \
                       `Backend` has no variants"
         )
     )]
@@ -433,6 +448,7 @@ impl LinuxPlatform {
                 loop_handle,
                 common,
                 environment,
+                startup.x11_socket,
             )?)),
         }
     }
@@ -474,8 +490,12 @@ impl LinuxPlatform {
     /// Runs between event-loop iterations, so no event source is mid-dispatch when the
     /// connection's sources are added or removed.
     fn apply_pending_mode(&self) {
-        let Some(mode) = self.pending_mode.borrow().clone() else {
-            return;
+        let (mode, startup) = {
+            let mut pending = self.pending_mode.borrow_mut();
+            let Some((mode, startup)) = pending.as_mut() else {
+                return;
+            };
+            (mode.clone(), std::mem::take(startup))
         };
         // `request_mode` rejects open windows, but one can be opened before this runs.
         let result = if self.connection.borrow().has_windows() {
@@ -489,9 +509,7 @@ impl LinuxPlatform {
                 WindowingRequest::Windowed(environment) => {
                     select_backend(self.allowed_modes, &environment)
                         .context("the environment names no allowed Wayland or X11 display server")
-                        .and_then(|backend| {
-                            self.connect(backend, &environment, StartupEnvironment::default())
-                        })
+                        .and_then(|backend| self.connect(backend, &environment, startup))
                         .map(|connection| self.replace_connection(connection))
                 }
             }
@@ -503,7 +521,11 @@ impl LinuxPlatform {
     }
 
     /// Validates a requested switch, then leaves it for the event loop to apply.
-    fn request_mode(&self, mode: WindowingRequest) -> Task<anyhow::Result<()>> {
+    fn request_mode(
+        &self,
+        mode: WindowingRequest,
+        startup: StartupEnvironment,
+    ) -> Task<anyhow::Result<()>> {
         if self.pending_mode.borrow().is_some() {
             return Task::ready(Err(anyhow!(
                 "a display mode transition is already in progress"
@@ -540,7 +562,7 @@ impl LinuxPlatform {
         }
         let (sender, receiver) = oneshot::channel();
         self.transition_waiter.borrow_mut().replace(sender);
-        *self.pending_mode.borrow_mut() = Some(mode);
+        *self.pending_mode.borrow_mut() = Some((mode, startup));
         // The wakeup persists until the loop next polls, so a request made before `run` starts is
         // applied after its first iteration.
         self.common.borrow().signal.wakeup();
@@ -688,7 +710,75 @@ impl Platform for LinuxPlatform {
     }
 
     fn request_windowing(&self, request: WindowingRequest) -> Task<anyhow::Result<()>> {
-        self.request_mode(request)
+        self.request_mode(request, StartupEnvironment::default())
+    }
+
+    #[cfg(feature = "wayland")]
+    fn request_windowing_with_wayland_socket(
+        &self,
+        environment: GraphicalEnvironment,
+        socket: std::os::unix::net::UnixStream,
+    ) -> Task<anyhow::Result<()>> {
+        if !matches!(
+            select_backend(self.allowed_modes, &environment),
+            Some(Backend::Wayland)
+        ) {
+            return Task::ready(Err(anyhow!("the environment does not select Wayland")));
+        }
+        self.request_mode(
+            WindowingRequest::Windowed(environment),
+            StartupEnvironment {
+                wayland_socket: Some(socket),
+                activation_token: None,
+                #[cfg(feature = "x11")]
+                x11_socket: None,
+            },
+        )
+    }
+
+    #[cfg(all(target_os = "linux", feature = "x11"))]
+    fn request_windowing_with_x11_socket(
+        &self,
+        environment: GraphicalEnvironment,
+        socket: Arc<File>,
+        screen: u32,
+    ) -> Task<anyhow::Result<()>> {
+        if !matches!(
+            select_backend(self.allowed_modes, &environment),
+            Some(Backend::X11)
+        ) {
+            return Task::ready(Err(anyhow!("the environment does not select X11")));
+        }
+        self.request_mode(
+            WindowingRequest::Windowed(environment),
+            StartupEnvironment {
+                x11_socket: Some((socket, screen)),
+                ..StartupEnvironment::default()
+            },
+        )
+    }
+
+    #[cfg(all(target_os = "freebsd", feature = "x11"))]
+    fn request_windowing_with_checked_x11_socket(
+        &self,
+        environment: GraphicalEnvironment,
+        path: PathBuf,
+        socket: Arc<File>,
+        screen: u32,
+    ) -> Task<anyhow::Result<()>> {
+        if !matches!(
+            select_backend(self.allowed_modes, &environment),
+            Some(Backend::X11)
+        ) {
+            return Task::ready(Err(anyhow!("the environment does not select X11")));
+        }
+        self.request_mode(
+            WindowingRequest::Windowed(environment),
+            StartupEnvironment {
+                x11_socket: Some((path, socket, screen)),
+                ..StartupEnvironment::default()
+            },
+        )
     }
 
     fn compositor_name(&self) -> &'static str {
@@ -697,6 +787,14 @@ impl Platform for LinuxPlatform {
 
     fn graphical_environment(&self) -> Option<GraphicalEnvironment> {
         self.connection.borrow().graphical_environment()
+    }
+
+    fn x11_display_socket_is_current(&self) -> bool {
+        #[cfg(feature = "x11")]
+        if let DisplayConnection::X11(connection) = &*self.connection.borrow() {
+            return connection.x11_display_socket_is_current();
+        }
+        true
     }
 
     fn restart(&self, binary_path: Option<PathBuf>, arguments: Vec<std::ffi::OsString>) {
@@ -736,6 +834,8 @@ impl Platform for LinuxPlatform {
             reason = "We are restarting ourselves, using std command thus is fine"
         )]
         let restart_process = new_std_command("/usr/bin/env")
+            .env_remove("WAYLAND_SOCKET")
+            .env_remove("XDG_ACTIVATION_TOKEN")
             .arg("bash")
             .arg("-c")
             .arg(script)
@@ -953,7 +1053,10 @@ impl Platform for LinuxPlatform {
         self.background_executor()
             .spawn(async move {
                 let mut command = new_std_command("xdg-open");
-                command.arg(path);
+                command
+                    .env_remove("WAYLAND_SOCKET")
+                    .env_remove("XDG_ACTIVATION_TOKEN")
+                    .arg(path);
                 if let Some(environment) = environment {
                     environment.apply_to(&mut command);
                 }
@@ -1194,6 +1297,9 @@ async fn run_open_commands(
 ) -> bool {
     for mut command in open::commands(target) {
         environment.apply_to(&mut command);
+        command
+            .env_remove("WAYLAND_SOCKET")
+            .env_remove("XDG_ACTIVATION_TOKEN");
         if let Some(token) = activation_token {
             command.env("XDG_ACTIVATION_TOKEN", token);
         }

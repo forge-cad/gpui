@@ -2,6 +2,7 @@ use anyhow::{Context as _, anyhow};
 use x11rb::connection::RequestConnection;
 
 use crate::linux::X11ClientStatePtr;
+use crate::linux::initial_display::InitialDisplay;
 use gpui::{
     AnyWindowHandle, Bounds, Decorations, DevicePixels, ForegroundExecutor, GpuSpecs, Modifiers,
     Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow,
@@ -17,10 +18,10 @@ use raw_window_handle as rwh;
 use x11rb::{
     connection::Connection,
     cookie::{Cookie, VoidCookie},
-    errors::ConnectionError,
+    errors::{ConnectionError, ReplyError},
     properties::{WmHints, WmSizeHints},
     protocol::{
-        sync,
+        ErrorKind, sync,
         xinput::{self, ConnectionExt as _},
         xproto::{self, ClientMessageEvent, ConnectionExt, TranslateCoordinatesReply},
     },
@@ -32,7 +33,7 @@ use std::{
     cell::RefCell, ffi::c_void, fmt::Display, num::NonZeroU32, ptr::NonNull, rc::Rc, sync::Arc,
 };
 
-use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES};
+use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES, client::wm_supports_atom};
 
 x11rb::atom_manager! {
     pub XcbAtoms: AtomsCookie {
@@ -78,6 +79,7 @@ x11rb::atom_manager! {
         _NET_WM_STATE_MODAL,
         _NET_WM_SYNC,
         _NET_SUPPORTED,
+        _NET_SUPPORTING_WM_CHECK,
         _MOTIF_WM_HINTS,
         _GTK_SHOW_WINDOW_MENU,
         _GTK_FRAME_EXTENTS,
@@ -279,6 +281,7 @@ pub struct X11WindowState {
     maximized_horizontal: bool,
     hidden: bool,
     active: bool,
+    initial_display: InitialDisplay,
     /// Owned by the client's `WindowRef`, which combines the mapped state with
     /// `VisibilityNotify`; this is the last value it reported.
     visibility: WindowVisibility,
@@ -844,6 +847,7 @@ impl X11WindowState {
                 atoms: *atoms,
                 input_handler: None,
                 active: false,
+                initial_display: InitialDisplay::new(),
                 // The window is not mapped until the client sees `MapNotify`.
                 visibility: WindowVisibility::Hidden,
                 hovered: false,
@@ -886,6 +890,7 @@ pub(crate) struct X11Window(pub X11WindowStatePtr);
 impl Drop for X11Window {
     fn drop(&mut self) {
         let mut state = self.0.state.borrow_mut();
+        state.initial_display.cancel();
 
         if let Some(parent) = state.parent.as_ref() {
             parent.state.borrow_mut().children.remove(&self.0.x_window);
@@ -922,6 +927,110 @@ enum WmHintPropertyState {
 }
 
 impl X11Window {
+    fn send_activation_request(&self) -> Result<VoidCookie<'_, XCBConnection>, ConnectionError> {
+        let state = self.0.state.borrow();
+        let data = [1, xproto::Time::CURRENT_TIME.into(), 0, 0, 0];
+        let message = xproto::ClientMessageEvent::new(
+            32,
+            self.0.x_window,
+            state.atoms._NET_ACTIVE_WINDOW,
+            data,
+        );
+        self.0.xcb.as_ref().send_event(
+            false,
+            state.x_root_window,
+            xproto::EventMask::SUBSTRUCTURE_REDIRECT | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
+            message,
+        )
+    }
+
+    fn check_activation_request(&self, can_activate: &gpui::ActivationCheck) -> anyhow::Result<()> {
+        anyhow::ensure!(can_activate(), "window activation request expired");
+        let xcb = self.0.xcb.as_ref();
+        let root = self.0.state.borrow().x_root_window;
+        let root_attributes = get_reply(
+            || "X11 window manager detection failed",
+            xcb.get_window_attributes(root),
+        )?;
+        if !root_attributes
+            .all_event_masks
+            .contains(xproto::EventMask::SUBSTRUCTURE_REDIRECT)
+        {
+            return self.focus_unmanaged(can_activate);
+        }
+        if !self.wm_supports_activation()? {
+            if self.has_input_focus()? {
+                return Ok(());
+            }
+            return Err(gpui::ActivationUnavailable(
+                "X11 window manager does not support _NET_ACTIVE_WINDOW",
+            )
+            .into());
+        }
+
+        anyhow::ensure!(can_activate(), "window activation request expired");
+        check_reply(
+            || "X11 activation request failed",
+            self.send_activation_request(),
+        )?;
+        // xcb_request_check can return no protocol error after a disconnect.
+        if let Some(error) = xcb.has_error() {
+            return Err(handle_connection_error(error)).context("X11 activation request failed");
+        }
+        Ok(())
+    }
+
+    fn wm_supports_activation(&self) -> anyhow::Result<bool> {
+        let state = self.0.state.borrow();
+        let xcb = self.0.xcb.as_ref();
+        if !wm_supports_atom(
+            xcb,
+            &state.atoms,
+            state.x_root_window,
+            state.atoms._NET_ACTIVE_WINDOW,
+        )? {
+            return Ok(false);
+        }
+        let check_atom = state.atoms._NET_SUPPORTING_WM_CHECK;
+        let Some(check_window) = wm_check_window(xcb, state.x_root_window, check_atom)? else {
+            return Ok(false);
+        };
+        Ok(check_window != state.x_root_window
+            && wm_check_window(xcb, check_window, check_atom)? == Some(check_window))
+    }
+
+    fn focus_unmanaged(&self, can_activate: &gpui::ActivationCheck) -> anyhow::Result<()> {
+        let xcb = self.0.xcb.as_ref();
+        let window = self.0.x_window;
+        anyhow::ensure!(can_activate(), "window activation request expired");
+        check_reply(
+            || "X11 could not raise the window",
+            xcb.configure_window(
+                window,
+                &xproto::ConfigureWindowAux::new().stack_mode(xproto::StackMode::ABOVE),
+            ),
+        )?;
+        anyhow::ensure!(can_activate(), "window activation request expired");
+        check_reply(
+            || "X11 could not set input focus",
+            xcb.set_input_focus(
+                xproto::InputFocus::POINTER_ROOT,
+                window,
+                x11rb::CURRENT_TIME,
+            ),
+        )?;
+        anyhow::ensure!(self.has_input_focus()?, "X11 did not focus the window");
+        Ok(())
+    }
+
+    fn has_input_focus(&self) -> anyhow::Result<bool> {
+        let focus = get_reply(
+            || "X11 could not query input focus",
+            self.0.xcb.get_input_focus(),
+        )?;
+        Ok(focus.focus == self.0.x_window)
+    }
+
     pub fn new(
         handle: AnyWindowHandle,
         client: X11ClientStatePtr,
@@ -1052,7 +1161,32 @@ impl X11Window {
     }
 }
 
+fn wm_check_window(
+    xcb: &XCBConnection,
+    window: xproto::Window,
+    check_atom: xproto::Atom,
+) -> anyhow::Result<Option<xproto::Window>> {
+    let reply = xcb
+        .get_property(false, window, check_atom, xproto::AtomEnum::WINDOW, 0, 1)
+        .map_err(handle_connection_error)?
+        .reply();
+    match reply {
+        Ok(property) if property.bytes_after == 0 => Ok(property
+            .value32()
+            .and_then(|mut ids| ids.next())
+            .filter(|id| *id != x11rb::NONE)),
+        Ok(_) => Ok(None),
+        // The root can retain the property after the manager's check window is destroyed.
+        Err(ReplyError::X11Error(error)) if error.error_kind == ErrorKind::Window => Ok(None),
+        Err(error) => Err(error).context("X11 _NET_SUPPORTING_WM_CHECK query failed"),
+    }
+}
+
 impl X11WindowStatePtr {
+    pub(crate) fn mark_initially_mapped(&self) {
+        self.state.borrow_mut().initial_display.complete();
+    }
+
     pub fn should_close(&self) -> bool {
         let mut cb = self.callbacks.borrow_mut();
         if let Some(mut should_close) = cb.should_close.take() {
@@ -1558,23 +1692,21 @@ impl PlatformWindow for X11Window {
     }
 
     fn activate(&self) {
-        let data = [1, xproto::Time::CURRENT_TIME.into(), 0, 0, 0];
-        let message = xproto::ClientMessageEvent::new(
-            32,
-            self.0.x_window,
-            self.0.state.borrow().atoms._NET_ACTIVE_WINDOW,
-            data,
-        );
-        self.0
-            .xcb
-            .send_event(
-                false,
-                self.0.state.borrow().x_root_window,
-                xproto::EventMask::SUBSTRUCTURE_REDIRECT | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
-                message,
-            )
-            .log_err();
+        self.send_activation_request().log_err();
         xcb_flush(&self.0.xcb);
+    }
+
+    fn activate_checked(
+        &self,
+        _: Option<&str>,
+        can_activate: gpui::ActivationCheck,
+    ) -> gpui::Task<anyhow::Result<()>> {
+        gpui::Task::ready(self.check_activation_request(&can_activate))
+    }
+
+    fn wait_for_initial_display(&self) -> gpui::Task<anyhow::Result<()>> {
+        let state = self.0.state.borrow();
+        state.executor.spawn(state.initial_display.wait())
     }
 
     fn request_attention(&self) {
