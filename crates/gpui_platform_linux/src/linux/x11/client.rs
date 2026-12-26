@@ -651,6 +651,27 @@ impl X11Client {
         !self.0.borrow().windows.is_empty()
     }
 
+    pub(crate) fn uses_filesystem_socket(&self) -> anyhow::Result<bool> {
+        // SAFETY: An all-zero sockaddr_un is valid to initialize.
+        let mut peer: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        let mut length = size_of::<libc::sockaddr_un>() as libc::socklen_t;
+        let state = self.0.borrow();
+        // SAFETY: XCB owns the live descriptor. The address and length are writable.
+        let result = unsafe {
+            libc::getpeername(
+                std::os::fd::AsRawFd::as_raw_fd(state.xcb_connection.as_ref()),
+                (&raw mut peer).cast(),
+                &mut length,
+            )
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(libc::c_int::from(peer.sun_family) == libc::AF_UNIX
+            && length as usize > std::mem::offset_of!(libc::sockaddr_un, sun_path)
+            && peer.sun_path[0] != 0)
+    }
+
     pub(crate) fn graphical_environment(&self) -> GraphicalEnvironment {
         self.0.borrow().graphical_environment.clone()
     }
