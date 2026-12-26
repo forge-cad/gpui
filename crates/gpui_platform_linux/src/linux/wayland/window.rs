@@ -1930,6 +1930,18 @@ impl PlatformWindow for WaylandWindow {
         }
     }
 
+    fn activate_with_token(&self, token: &str) -> bool {
+        if token.is_empty() || token.contains('\0') {
+            return false;
+        }
+        let state = self.borrow();
+        let Some(activation) = state.globals.activation.as_ref() else {
+            return false;
+        };
+        activation.activate(token.to_owned(), &state.surface);
+        true
+    }
+
     fn request_attention(&self) {}
 
     fn is_active(&self) -> bool {

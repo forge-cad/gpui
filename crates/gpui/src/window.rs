@@ -7661,6 +7661,12 @@ impl Window {
         self.platform_window.activate();
     }
 
+    /// Requests activation using a launcher token.
+    /// Returns whether the platform submitted the request. The compositor decides whether to grant focus.
+    pub fn activate_window_with_token(&self, token: &str) -> bool {
+        self.platform_window.activate_with_token(token)
+    }
+
     /// Requests that the operating system draw attention to this window.
     pub fn request_attention(&self) {
         self.platform_window.request_attention();
