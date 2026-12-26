@@ -51,6 +51,12 @@ use gpui::{ClipboardItem, Image, ImageFormat, hash};
 use gpui_util::collections::FxHashMap;
 use strum::IntoEnumIterator;
 
+use super::clipboard_endpoint::ClipboardEndpoint;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "clipboard_tests.rs"]
+mod tests;
+
 type Result<T, E = Error> = std::result::Result<T, E>;
 
 static CLIPBOARD: Mutex<Option<GlobalClipboard>> = parking_lot::const_mutex(None);
@@ -125,8 +131,7 @@ struct XContext {
 }
 
 struct Inner {
-    /// The X display every clipboard connection uses.
-    display: String,
+    endpoint: ClipboardEndpoint,
     /// The context for the thread which serves clipboard read
     /// requests coming to us.
     server: XContext,
@@ -143,12 +148,8 @@ struct Inner {
 }
 
 impl XContext {
-    fn new(display: &str) -> Result<Self> {
-        // create a new connection to an X11 server
-        let (conn, screen_num): (RustConnection, _) = RustConnection::connect(Some(display))
-            .map_err(|_| {
-                Error::unknown("X11 server connection timed out because it was unreachable")
-            })?;
+    fn new(endpoint: &ClipboardEndpoint) -> Result<Self> {
+        let (conn, screen_num) = endpoint.connect().map_err(into_unknown)?;
         let screen = conn
             .setup()
             .roots
@@ -211,15 +212,15 @@ enum ReadSelNotifyResult {
 }
 
 impl Inner {
-    fn new(display: &str) -> Result<Self> {
-        let server = XContext::new(display)?;
+    fn new(endpoint: ClipboardEndpoint) -> Result<Self> {
+        let server = XContext::new(&endpoint)?;
         let atoms = Atoms::new(&server.conn)
             .map_err(into_unknown)?
             .reply()
             .map_err(into_unknown)?;
 
         Ok(Self {
-            display: display.to_owned(),
+            endpoint,
             server,
             atoms,
             clipboard: Selection::default(),
@@ -301,7 +302,7 @@ impl Inner {
             }
             return Err(Error::ContentNotAvailable);
         }
-        let reader = XContext::new(&self.display)?;
+        let reader = XContext::new(&self.endpoint)?;
 
         let highest_precedence_format =
             match self.read_single(&reader, selection, self.atoms.TARGETS) {
@@ -954,16 +955,27 @@ pub(crate) struct Clipboard {
 }
 
 impl Clipboard {
-    /// Returns the process's clipboard, connecting it to `display` if it doesn't exist yet.
-    pub(crate) fn new(display: &str) -> Result<Self> {
+    /// Returns the process's clipboard for the selected endpoint.
+    pub(super) fn new(endpoint: ClipboardEndpoint) -> Result<Self> {
         let mut global_cb = CLIPBOARD.lock();
+        if global_cb
+            .as_ref()
+            .is_some_and(|clipboard| clipboard.inner.serve_stopped.load(Ordering::Relaxed))
+        {
+            drop(global_cb.take());
+        }
         if let Some(global_cb) = &*global_cb {
+            if !global_cb.inner.endpoint.can_share(&endpoint) {
+                return Err(Error::unknown(
+                    "the clipboard is already attached to another X11 display",
+                ));
+            }
             return Ok(Self {
                 inner: Arc::clone(&global_cb.inner),
             });
         }
         // At this point we know that the clipboard does not exist.
-        let ctx = Arc::new(Inner::new(display)?);
+        let ctx = Arc::new(Inner::new(endpoint)?);
         let join_handle = std::thread::Builder::new()
             .name("Clipboard".to_owned())
             .spawn({
@@ -1087,7 +1099,11 @@ impl Drop for Clipboard {
         // We start with locking the global guard to prevent race
         // conditions below.
         let mut global_cb = CLIPBOARD.lock();
-        if Arc::strong_count(&self.inner) == MIN_OWNERS {
+        if global_cb
+            .as_ref()
+            .is_some_and(|clipboard| Arc::ptr_eq(&self.inner, &clipboard.inner))
+            && Arc::strong_count(&self.inner) == MIN_OWNERS
+        {
             // If the are the only owners of the clipboard are ourselves and
             // the global object, then we should destroy the global object,
             // and send the data to the clipboard manager.

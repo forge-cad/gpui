@@ -1,8 +1,11 @@
 mod client;
 mod clipboard;
+mod clipboard_endpoint;
 mod display;
 mod event;
+mod unix_endpoint;
 mod window;
+mod xauthority;
 mod xim_handler;
 
 pub(crate) use client::*;

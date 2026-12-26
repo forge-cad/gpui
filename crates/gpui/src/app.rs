@@ -1502,6 +1502,24 @@ impl App {
             .request_windowing_with_wayland_socket(environment, socket)
     }
 
+    /// Switches to a numbered X11 display using one endpoint for windows and the clipboard.
+    /// If the selector chooses a filesystem socket, GPUI opens all connections through `opener`.
+    /// Return `NotFound` or `ConnectionRefused` for an unavailable filesystem endpoint.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn request_windowing_with_x11_socket_opener(
+        &self,
+        environment: crate::GraphicalEnvironment,
+        opener: crate::X11SocketOpener,
+    ) -> Task<anyhow::Result<()>> {
+        if !self.windows.is_empty() {
+            return Task::ready(Err(anyhow::anyhow!(
+                "cannot switch windowing modes while windows are open"
+            )));
+        }
+        self.platform
+            .request_windowing_with_x11_socket_opener(environment, opener)
+    }
+
     /// The environment of the display server the platform is connected to, or `None` while
     /// headless. Its activation token is always unset, since the connection has used it.
     ///

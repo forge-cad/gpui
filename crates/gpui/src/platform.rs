@@ -390,6 +390,11 @@ bitflags::bitflags! {
 
 pub use platform_info::{OperatingSystem, PlatformInfo, PlatformTarget};
 
+/// Opens a fresh connection to the same inspected X11 filesystem socket on every call.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub type X11SocketOpener =
+    Arc<dyn Fn() -> std::io::Result<std::os::unix::net::UnixStream> + Send + Sync>;
+
 #[expect(missing_docs)]
 pub trait Platform: 'static {
     /// Returns the host OS and application target reported by this backend.
@@ -420,6 +425,17 @@ pub trait Platform: 'static {
     ) -> Task<anyhow::Result<()>> {
         Task::ready(Err(anyhow::anyhow!(
             "this platform cannot attach to a connected Wayland socket"
+        )))
+    }
+    /// Switches to X11, using the opener if the display selects a filesystem socket.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn request_windowing_with_x11_socket_opener(
+        &self,
+        _environment: GraphicalEnvironment,
+        _opener: X11SocketOpener,
+    ) -> Task<anyhow::Result<()>> {
+        Task::ready(Err(anyhow::anyhow!(
+            "this platform cannot attach to an inspected X11 socket"
         )))
     }
     fn restart(&self, binary_path: Option<PathBuf>, arguments: Vec<OsString>);
