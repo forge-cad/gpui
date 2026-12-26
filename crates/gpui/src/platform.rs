@@ -3,7 +3,7 @@ mod keyboard;
 mod keystroke;
 mod platform_info;
 
-#[cfg(all(target_os = "linux", feature = "wayland"))]
+#[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
 #[expect(missing_docs)]
 pub mod layer_shell;
 
@@ -411,6 +411,39 @@ pub trait Platform: 'static {
             "this platform cannot switch between headless and windowed modes"
         )))
     }
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn request_windowing_with_wayland_socket(
+        &self,
+        _environment: GraphicalEnvironment,
+        _socket: std::os::unix::net::UnixStream,
+    ) -> Task<anyhow::Result<()>> {
+        Task::ready(Err(anyhow::anyhow!(
+            "this platform cannot attach to a connected Wayland socket"
+        )))
+    }
+    #[cfg(target_os = "linux")]
+    fn request_windowing_with_x11_socket(
+        &self,
+        _environment: GraphicalEnvironment,
+        _socket: Arc<std::fs::File>,
+        _screen: u32,
+    ) -> Task<anyhow::Result<()>> {
+        Task::ready(Err(anyhow::anyhow!(
+            "this platform cannot attach to a pinned X11 socket"
+        )))
+    }
+    #[cfg(target_os = "freebsd")]
+    fn request_windowing_with_checked_x11_socket(
+        &self,
+        _environment: GraphicalEnvironment,
+        _path: PathBuf,
+        _socket: Arc<std::fs::File>,
+        _screen: u32,
+    ) -> Task<anyhow::Result<()>> {
+        Task::ready(Err(anyhow::anyhow!(
+            "this platform cannot attach to an inspected X11 socket"
+        )))
+    }
     fn restart(&self, binary_path: Option<PathBuf>, arguments: Vec<OsString>);
     fn activate(&self, ignoring_other_apps: bool);
     /// Sets the initial or current activation policy. Has no effect outside macOS.
@@ -613,6 +646,11 @@ pub trait Platform: 'static {
     /// connected to. See [`App::graphical_environment`].
     fn graphical_environment(&self) -> Option<GraphicalEnvironment> {
         None
+    }
+    /// Whether the X11 connection's inspected socket still has its original identity.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn x11_display_socket_is_current(&self) -> bool {
+        true
     }
     fn app_path(&self) -> Result<PathBuf>;
     fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf>;
@@ -1286,6 +1324,14 @@ pub enum TextInputStateChange {
     ContentChanged,
 }
 
+/// Reports whether a pending activation may still change focus.
+pub type ActivationCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// The platform could not submit a window activation request.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct ActivationUnavailable(pub &'static str);
+
 #[expect(missing_docs)]
 pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn bounds(&self) -> Bounds<Pixels>;
@@ -1334,6 +1380,28 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         answers: &[PromptButton],
     ) -> Option<oneshot::Receiver<usize>>;
     fn activate(&self);
+    /// Requests activation and checks that the display server processed it where supported.
+    fn activate_checked(
+        &self,
+        token: Option<&str>,
+        can_activate: ActivationCheck,
+    ) -> Task<anyhow::Result<()>> {
+        if !can_activate() {
+            return Task::ready(Err(anyhow::anyhow!("window activation request expired")));
+        }
+        if !token.is_some_and(|token| self.activate_with_token(token)) {
+            self.activate();
+        }
+        Task::ready(Ok(()))
+    }
+    /// Waits for the platform's initial configuration or mapping of this window.
+    fn wait_for_initial_display(&self) -> Task<anyhow::Result<()>> {
+        Task::ready(Ok(()))
+    }
+    /// Requests activation using a token supplied by the launcher, if supported.
+    fn activate_with_token(&self, _token: &str) -> bool {
+        false
+    }
     /// Requests that the operating system draw attention to this window.
     fn request_attention(&self) {}
     fn is_active(&self) -> bool;
@@ -1478,7 +1546,7 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     }
     fn start_window_resize(&self, _edge: ResizeEdge) {}
     fn set_exclusive_zone(&self, _zone: Pixels) {}
-    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
     fn set_exclusive_edge(&self, _edge: layer_shell::Anchor) {}
     fn set_input_region(&self, _region: Option<&[Bounds<Pixels>]>) {}
     fn window_decorations(&self) -> Decorations {
@@ -3085,7 +3153,7 @@ pub enum WindowKind {
 
     /// A Wayland LayerShell window, used to draw overlays or backgrounds for applications such as
     /// docks, notifications or wallpapers.
-    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
     LayerShell(layer_shell::LayerShellOptions),
 
     /// A window that appears on top of its parent window and blocks interaction with it

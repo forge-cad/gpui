@@ -3155,7 +3155,7 @@ impl Window {
     /// This is only needed to disambiguate a corner-anchored surface; otherwise the
     /// edge is deduced from the anchor. The edge must be a single edge the surface
     /// is anchored to, or it is ignored. (Wayland layer-shell windows only)
-    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
     pub fn set_exclusive_edge(&self, edge: crate::layer_shell::Anchor) {
         self.platform_window.set_exclusive_edge(edge);
     }
@@ -7659,6 +7659,27 @@ impl Window {
     /// Focus the current window and bring it to the foreground at the platform level.
     pub fn activate_window(&self) {
         self.platform_window.activate();
+    }
+
+    /// Requests activation, optionally with a launcher token, and waits for the display
+    /// server to process the request where supported.
+    pub fn activate_window_checked(
+        &self,
+        token: Option<&str>,
+        can_activate: crate::ActivationCheck,
+    ) -> Task<anyhow::Result<()>> {
+        self.platform_window.activate_checked(token, can_activate)
+    }
+
+    /// Waits for the initial platform configuration that lets this window display.
+    pub fn wait_for_initial_display(&self) -> Task<anyhow::Result<()>> {
+        self.platform_window.wait_for_initial_display()
+    }
+
+    /// Requests activation using a launcher token.
+    /// Returns whether the platform submitted the request. The compositor decides whether to grant focus.
+    pub fn activate_window_with_token(&self, token: &str) -> bool {
+        self.platform_window.activate_with_token(token)
     }
 
     /// Requests that the operating system draw attention to this window.

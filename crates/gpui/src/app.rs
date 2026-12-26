@@ -1479,6 +1479,59 @@ impl App {
         self.platform.request_windowing(request)
     }
 
+    /// Switches a headless app to Wayland using an already connected stream.
+    /// The environment describes the session for applications launched by GPUI.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn request_windowing_with_wayland_socket(
+        &self,
+        environment: crate::GraphicalEnvironment,
+        socket: std::os::unix::net::UnixStream,
+    ) -> Task<anyhow::Result<()>> {
+        if !self.windows.is_empty() {
+            return Task::ready(Err(anyhow::anyhow!(
+                "cannot switch windowing modes while windows are open"
+            )));
+        }
+        self.platform
+            .request_windowing_with_wayland_socket(environment, socket)
+    }
+
+    /// Switches a headless app to X11 over a Unix socket pinned with a Linux `O_PATH` descriptor.
+    /// The environment describes the session for applications launched by GPUI.
+    #[cfg(target_os = "linux")]
+    pub fn request_windowing_with_x11_socket(
+        &self,
+        environment: crate::GraphicalEnvironment,
+        socket: std::sync::Arc<std::fs::File>,
+        screen: u32,
+    ) -> Task<anyhow::Result<()>> {
+        if !self.windows.is_empty() {
+            return Task::ready(Err(anyhow::anyhow!(
+                "cannot switch windowing modes while windows are open"
+            )));
+        }
+        self.platform
+            .request_windowing_with_x11_socket(environment, socket, screen)
+    }
+
+    /// Switches a headless FreeBSD app to X11, checking the named socket against its descriptor.
+    #[cfg(target_os = "freebsd")]
+    pub fn request_windowing_with_checked_x11_socket(
+        &self,
+        environment: crate::GraphicalEnvironment,
+        path: std::path::PathBuf,
+        socket: std::sync::Arc<std::fs::File>,
+        screen: u32,
+    ) -> Task<anyhow::Result<()>> {
+        if !self.windows.is_empty() {
+            return Task::ready(Err(anyhow::anyhow!(
+                "cannot switch windowing modes while windows are open"
+            )));
+        }
+        self.platform
+            .request_windowing_with_checked_x11_socket(environment, path, socket, screen)
+    }
+
     /// The environment of the display server the platform is connected to, or `None` while
     /// headless. Its activation token is always unset, since the connection has used it.
     ///
@@ -1490,6 +1543,12 @@ impl App {
     /// policy is `Accessory`. Always `None` on platforms that can't switch windowing modes.
     pub fn graphical_environment(&self) -> Option<crate::GraphicalEnvironment> {
         self.platform.graphical_environment()
+    }
+
+    /// Whether the X11 connection's inspected socket still has its original identity.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn x11_display_socket_is_current(&self) -> bool {
+        self.platform.x11_display_socket_is_current()
     }
 
     /// Returns the current policy for hiding the cursor in response to
@@ -1770,6 +1829,16 @@ impl App {
         options: crate::WindowOptions,
         build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
     ) -> Task<anyhow::Result<WindowHandle<V>>> {
+        self.open_window_if(options, || true, build_root_view)
+    }
+
+    /// Opens a window if `can_open` still returns true when the queued creation starts.
+    pub fn open_window_if<V: 'static + Render>(
+        &mut self,
+        options: crate::WindowOptions,
+        can_open: impl FnOnce() -> bool + 'static,
+        build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
+    ) -> Task<anyhow::Result<WindowHandle<V>>> {
         if self.quitting {
             return Task::ready(Err(anyhow::anyhow!("app is quitting")));
         }
@@ -1778,6 +1847,7 @@ impl App {
                 if cx.quitting {
                     anyhow::bail!("app is quitting");
                 }
+                anyhow::ensure!(can_open(), "window creation was canceled");
                 cx.open_window_sync(options, build_root_view)
             })
         })
