@@ -33,14 +33,14 @@ use objc2::{
 use objc2_app_kit::{
     NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSAppearanceNameVibrantDark,
     NSAppearanceNameVibrantLight, NSApplication, NSApplicationActivationPolicy,
-    NSApplicationOcclusionState, NSControlStateValueOn, NSCursor, NSDocumentController,
-    NSEventModifierFlags, NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK, NSOpenPanel,
-    NSSavePanel, NSScroller, NSScrollerStyle, NSWorkspace, NSWorkspaceDidWakeNotification,
-    NSWorkspaceWillSleepNotification,
+    NSApplicationOcclusionState, NSControlStateValueOn, NSCursor, NSDocumentController, NSEvent,
+    NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK,
+    NSOpenPanel, NSSavePanel, NSScroller, NSScrollerStyle, NSWorkspace,
+    NSWorkspaceDidWakeNotification, NSWorkspaceWillSleepNotification,
 };
 use objc2_foundation::{
-    NSActivityOptions, NSArray, NSBundle, NSError, NSInteger, NSProcessInfo, NSString, NSURL,
-    NSUTF8StringEncoding,
+    NSActivityOptions, NSArray, NSBundle, NSError, NSInteger, NSPoint, NSProcessInfo, NSString,
+    NSURL, NSUTF8StringEncoding,
 };
 use parking_lot::Mutex;
 use semver::Version;
@@ -505,6 +505,31 @@ impl MacPlatform {
             self.0.lock().system_power_observers_registered = true;
         }
     }
+}
+
+/// Requests that the running AppKit event loop return to its caller.
+pub fn stop_event_loop() {
+    DispatchQueue::main().exec_async(|| {
+        autoreleasepool(|_| {
+            let main_thread = main_thread_marker().expect("the AppKit event loop runs on the main thread");
+            let application = NSApplication::sharedApplication(main_thread);
+            let event = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+                NSEventType::ApplicationDefined,
+                NSPoint::new(0., 0.),
+                NSEventModifierFlags::empty(),
+                0.,
+                0,
+                None,
+                0,
+                0,
+                0,
+            )
+            .expect("AppKit can create an application-defined event");
+            application.stop(None);
+            // AppKit checks the stop flag after dispatching an event.
+            application.postEvent_atStart(&event, true);
+        });
+    });
 }
 
 impl Platform for MacPlatform {

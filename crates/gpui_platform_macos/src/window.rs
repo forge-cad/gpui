@@ -4,16 +4,16 @@ use crate::{
     kTISPropertyInputSourceIsASCIICapable, kTISPropertyInputSourceType, kTISTypeKeyboardInputMode,
     ns_string, renderer,
 };
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use gpui::{
-    AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, ExternalDragPayload,
-    ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource, KeyDownEvent,
-    KeybindingKeystroke, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel,
-    RequestFrameOptions, SharedString, Size, SystemWindowTab, WindowAppearance,
+    ActivationCheck, AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle,
+    ExternalDragPayload, ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource,
+    KeyDownEvent, KeybindingKeystroke, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay,
+    PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
+    PromptLevel, RequestFrameOptions, SharedString, Size, SystemWindowTab, Task, WindowAppearance,
     WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind, WindowParams,
     WindowVisibility, point, px, size,
 };
@@ -40,14 +40,14 @@ use objc2::{
 )]
 use objc2_app_kit::NSFilenamesPboardType;
 use objc2_app_kit::{
-    NSAlert, NSAlertStyle, NSAppearance, NSAutoresizingMaskOptions, NSBackingStoreType, NSBeep,
-    NSButton, NSColor, NSDragOperation, NSDraggingContext, NSDraggingImageComponent,
-    NSDraggingImageComponentIconKey, NSDraggingItem, NSEventModifierFlags, NSEventType,
-    NSPasteboardWriting, NSRequestUserAttentionType, NSScreen, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode,
-    NSVisualEffectMaterial, NSVisualEffectState, NSWindow, NSWindowAnimationBehavior,
-    NSWindowButton, NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowOrderingMode,
-    NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
+    NSAlert, NSAlertStyle, NSAppearance, NSApplication, NSAutoresizingMaskOptions,
+    NSBackingStoreType, NSBeep, NSButton, NSColor, NSDragOperation, NSDraggingContext,
+    NSDraggingImageComponent, NSDraggingImageComponentIconKey, NSDraggingItem,
+    NSEventModifierFlags, NSEventType, NSPasteboardWriting, NSRequestUserAttentionType, NSScreen,
+    NSTrackingArea, NSTrackingAreaOptions, NSView, NSViewLayerContentsRedrawPolicy,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSWindow,
+    NSWindowAnimationBehavior, NSWindowButton, NSWindowCollectionBehavior, NSWindowOcclusionState,
+    NSWindowOrderingMode, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{
@@ -1016,6 +1016,47 @@ pub(crate) struct MacWindow(
 );
 
 impl MacWindow {
+    fn queue_activation(
+        &self,
+        can_activate: ActivationCheck,
+        activate_application: bool,
+    ) -> Task<Result<()>> {
+        let (window, view, closed, executor) = {
+            let lock = self.0.lock();
+            (
+                lock.native_window,
+                lock.native_view.as_ptr(),
+                lock.closed.clone(),
+                lock.foreground_executor.clone(),
+            )
+        };
+        let main_thread = self.1;
+        let can_order_window = can_activate.clone();
+        schedule_activation(&executor, can_activate, move || {
+            ensure!(
+                !closed.load(Ordering::Acquire),
+                "window closed before activation"
+            );
+            if activate_application {
+                let application = NSApplication::sharedApplication(main_thread);
+                #[allow(deprecated)]
+                application.activateIgnoringOtherApps(true);
+                ensure!(
+                    !closed.load(Ordering::Acquire),
+                    "window closed before activation"
+                );
+            }
+            let window = unsafe { &*window.cast::<NSWindow>() };
+            if !window.isVisible() {
+                let view = unsafe { &*view.cast::<NSView>() };
+                view.setNeedsDisplay(true);
+            }
+            ensure!(can_order_window(), "window activation request expired");
+            window.makeKeyAndOrderFront(None);
+            Ok(())
+        })
+    }
+
     pub fn open(
         handle: AnyWindowHandle,
         WindowParams {
@@ -1513,6 +1554,17 @@ fn if_window_not_closed(closed: Arc<AtomicBool>, f: impl FnOnce()) {
     }
 }
 
+fn schedule_activation(
+    executor: &ForegroundExecutor,
+    can_activate: ActivationCheck,
+    activate: impl FnOnce() -> Result<()> + 'static,
+) -> Task<Result<()>> {
+    executor.spawn(async move {
+        ensure!(can_activate(), "window activation request expired");
+        activate()
+    })
+}
+
 /// Runs `f` on the main thread from the run loop instead of the main dispatch queue.
 /// Must be called on the main thread.
 ///
@@ -1883,23 +1935,11 @@ impl PlatformWindow for MacWindow {
     }
 
     fn activate(&self) {
-        let lock = self.0.lock();
-        let window = lock.native_window;
-        let view = lock.native_view.as_ptr();
-        let closed = lock.closed.clone();
-        let executor = lock.foreground_executor.clone();
-        executor
-            .spawn(async move {
-                if !closed.load(Ordering::Acquire) {
-                    let window = unsafe { &*window.cast::<NSWindow>() };
-                    if !window.isVisible() {
-                        let view = unsafe { &*view.cast::<NSView>() };
-                        view.setNeedsDisplay(true);
-                    }
-                    window.makeKeyAndOrderFront(None);
-                }
-            })
-            .detach();
+        self.queue_activation(Arc::new(|| true), false).detach();
+    }
+
+    fn activate_checked(&self, _: Option<&str>, can_activate: ActivationCheck) -> Task<Result<()>> {
+        self.queue_activation(can_activate, true)
     }
 
     fn request_attention(&self) {
@@ -4447,6 +4487,38 @@ extern "C" fn toggle_tab_bar(this: &AnyObject, _sel: Sel, _id: *mut AnyObject) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    async fn queued_activation_checks_liveness_before_submitting(cx: &mut gpui::TestAppContext) {
+        for expires in [true, false] {
+            let live = Arc::new(AtomicBool::new(true));
+            let submitted = Rc::new(Cell::new(false));
+            let can_activate = {
+                let live = live.clone();
+                Arc::new(move || live.load(Ordering::Acquire))
+            };
+            let task = schedule_activation(cx.foreground_executor(), can_activate, {
+                let submitted = submitted.clone();
+                move || {
+                    submitted.set(true);
+                    Ok(())
+                }
+            });
+            assert!(!submitted.get());
+            live.store(!expires, Ordering::Release);
+
+            if expires {
+                assert_eq!(
+                    task.await.unwrap_err().to_string(),
+                    "window activation request expired"
+                );
+                assert!(!submitted.get());
+            } else {
+                task.await.unwrap();
+                assert!(submitted.get());
+            }
+        }
+    }
 
     #[test]
     fn display_id_for_screen_handles_missing_metadata() {
