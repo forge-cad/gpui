@@ -1479,6 +1479,12 @@ impl App {
         self.platform.request_windowing(request)
     }
 
+    /// Reports whether the connected X11 server uses a filesystem-backed Unix socket.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn x11_uses_filesystem_socket(&self) -> anyhow::Result<bool> {
+        self.platform.x11_uses_filesystem_socket()
+    }
+
     /// The environment of the display server the platform is connected to, or `None` while
     /// headless. Its activation token is always unset, since the connection has used it.
     ///

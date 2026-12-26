@@ -695,6 +695,15 @@ impl Platform for LinuxPlatform {
         self.connection.borrow().compositor_name()
     }
 
+    #[cfg(feature = "x11")]
+    fn x11_uses_filesystem_socket(&self) -> anyhow::Result<bool> {
+        let connection = self.connection.borrow();
+        let DisplayConnection::X11(connection) = &*connection else {
+            return Err(anyhow!("this platform has no X11 connection"));
+        };
+        connection.uses_filesystem_socket()
+    }
+
     fn graphical_environment(&self) -> Option<GraphicalEnvironment> {
         self.connection.borrow().graphical_environment()
     }

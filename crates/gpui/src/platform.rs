@@ -614,6 +614,11 @@ pub trait Platform: 'static {
     fn graphical_environment(&self) -> Option<GraphicalEnvironment> {
         None
     }
+    /// Reports whether the connected X11 server uses a filesystem-backed Unix socket.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn x11_uses_filesystem_socket(&self) -> anyhow::Result<bool> {
+        Err(anyhow::anyhow!("this platform has no X11 connection"))
+    }
     fn app_path(&self) -> Result<PathBuf>;
     fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf>;
 
