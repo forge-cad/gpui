@@ -1479,6 +1479,23 @@ impl App {
         self.platform.request_windowing(request)
     }
 
+    /// Switches to Wayland using an already connected stream.
+    /// The environment describes the session for applications launched by GPUI.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn request_windowing_with_wayland_socket(
+        &self,
+        environment: crate::GraphicalEnvironment,
+        socket: std::os::unix::net::UnixStream,
+    ) -> Task<anyhow::Result<()>> {
+        if !self.windows.is_empty() {
+            return Task::ready(Err(anyhow::anyhow!(
+                "cannot switch windowing modes while windows are open"
+            )));
+        }
+        self.platform
+            .request_windowing_with_wayland_socket(environment, socket)
+    }
+
     /// The environment of the display server the platform is connected to, or `None` while
     /// headless. Its activation token is always unset, since the connection has used it.
     ///
