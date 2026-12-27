@@ -36,7 +36,7 @@ pub(super) fn resolve_automatic_transport(
     deadline: Option<Instant>,
 ) -> anyhow::Result<AutomaticTransport> {
     #[cfg(target_os = "linux")]
-    if let Some((endpoint, stream)) = UnixEndpoint::try_abstract_for_display(display)? {
+    if let Some((endpoint, stream)) = UnixEndpoint::try_abstract_for_display(display, deadline)? {
         return Ok(AutomaticTransport::Unix(endpoint, stream));
     }
     let endpoint = UnixEndpoint::Filesystem(opener);

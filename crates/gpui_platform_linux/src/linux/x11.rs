@@ -13,6 +13,8 @@ mod relaunch_probe;
 #[cfg(target_os = "linux")]
 mod socket_diag;
 mod tcp_transport;
+#[cfg(target_os = "linux")]
+mod unix_connect;
 mod unix_endpoint;
 mod window;
 mod xauthority;
@@ -21,6 +23,8 @@ mod xim_handler;
 pub use self::automatic_transport::{probe_automatic_x11_endpoint, probe_automatic_x11_transport};
 pub use self::relaunch_probe::probe_x11_relaunch_endpoint;
 pub use self::tcp_transport::probe_named_x11_peer;
+#[cfg(target_os = "linux")]
+pub use self::unix_connect::connect_x11_unix_before;
 #[cfg(target_os = "linux")]
 pub use self::unix_endpoint::x11_abstract_socket_available;
 pub(crate) use client::*;

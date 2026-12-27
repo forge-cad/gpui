@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 use std::{io, os::unix::net::UnixStream, sync::Arc};
 
 use gpui::{X11Endpoint, X11SocketOpener};
@@ -44,8 +46,11 @@ impl UnixEndpoint {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn try_abstract_for_display(display: u16) -> io::Result<Option<(Self, UnixStream)>> {
-        Ok(AbstractEndpoint::try_connect(display)?
+    pub(super) fn try_abstract_for_display(
+        display: u16,
+        deadline: Option<Instant>,
+    ) -> io::Result<Option<(Self, UnixStream)>> {
+        Ok(AbstractEndpoint::try_connect(display, deadline)?
             .map(|(endpoint, stream)| (Self::Abstract(endpoint), stream)))
     }
 
@@ -64,5 +69,5 @@ impl UnixEndpoint {
 /// This only opens a Unix stream. It does not perform X11 setup or authentication.
 #[cfg(target_os = "linux")]
 pub fn x11_abstract_socket_available(display: u16) -> io::Result<bool> {
-    Ok(open_abstract(&abstract_address(display)?)?.is_some())
+    Ok(open_abstract(&abstract_address(display)?, None)?.is_some())
 }

@@ -22,13 +22,15 @@ pub(super) fn connect_named_tcp(
     parsed: &ParsedDisplay,
     deadline: Option<Instant>,
 ) -> anyhow::Result<TcpStream> {
-    let tcp = match parsed.protocol.as_deref() {
-        None => !parsed.host.is_empty(),
-        Some("tcp" | "inet" | "inet6") => true,
-        _ => false,
+    let family = match parsed.protocol.as_deref() {
+        None if !parsed.host.is_empty() => libc::AF_UNSPEC,
+        Some("tcp") => libc::AF_UNSPEC,
+        Some("inet") => libc::AF_INET,
+        Some("inet6") => libc::AF_INET6,
+        _ => anyhow::bail!("expected a named TCP X11 display selector"),
     };
     ensure!(
-        tcp && parsed.host != "unix",
+        parsed.host != "unix",
         "expected a named TCP X11 display selector"
     );
 
@@ -38,6 +40,10 @@ pub(super) fn connect_named_tcp(
         .strip_prefix('[')
         .and_then(|host| host.strip_suffix(']'))
     {
+        ensure!(
+            family != libc::AF_INET,
+            "an inet/ X11 selector requires an IPv4 address"
+        );
         let literal = CString::new(literal)?;
         return connect_tcp(
             &literal,
@@ -52,7 +58,7 @@ pub(super) fn connect_named_tcp(
     } else {
         CString::new(host.as_str())?
     };
-    connect_tcp(&host, parsed.display, libc::AF_UNSPEC, 0, deadline)
+    connect_tcp(&host, parsed.display, family, 0, deadline)
 }
 
 pub(super) fn connect_tcp(
@@ -193,6 +199,7 @@ mod tests {
             stream.set_read_timeout(Some(Duration::from_secs(1)))?;
             assert_eq!(stream.read(&mut [0])?, 0);
         }
+        assert!(probe_named_x11_peer(&format!("inet6/127.0.0.1:{display}")).is_err());
         Ok(())
     }
 
@@ -216,6 +223,7 @@ mod tests {
             probe_named_x11_peer(&format!("inet6/[::1]:{display}"))?,
             address
         );
+        assert!(probe_named_x11_peer(&format!("inet/[::1]:{display}")).is_err());
         Ok(())
     }
 

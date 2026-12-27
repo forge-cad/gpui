@@ -12,7 +12,10 @@ const UNIX_DIAG_NAME: u16 = 0;
 const HEADER_LEN: usize = 16;
 const SEQUENCE: u32 = 1;
 
-pub(super) fn listener_cookie(name: &[u8]) -> io::Result<Option<[u32; 2]>> {
+pub(super) fn listener_cookie(
+    name: &[u8],
+    probe_deadline: Option<Instant>,
+) -> io::Result<Option<[u32; 2]>> {
     // SAFETY: The address family and protocol select the kernel's socket diagnostic endpoint.
     let fd = unsafe {
         libc::socket(
@@ -60,7 +63,8 @@ pub(super) fn listener_cookie(name: &[u8]) -> io::Result<Option<[u32; 2]>> {
 
     let mut buffer = vec![0u8; 64 * 1024];
     let mut cookie = None;
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let limit = Instant::now() + Duration::from_secs(1);
+    let deadline = probe_deadline.map_or(limit, |deadline| deadline.min(limit));
     loop {
         let mut messages = receive(&socket, &mut buffer, deadline)?;
         while !messages.is_empty() {

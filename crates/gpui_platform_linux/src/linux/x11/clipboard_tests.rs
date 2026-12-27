@@ -46,7 +46,7 @@ fn windows_and_clipboard_use_the_same_transport() -> anyhow::Result<()> {
     let (_filesystem_server, other_display) = Xvfb::start("1024x768x24")?;
     let filesystem_path = socket_path(other_display);
     let _redirect = SocketRedirect::new(socket_path(display), filesystem_path.clone())?;
-    let (abstract_endpoint, _) = UnixEndpoint::try_abstract_for_display(display)?
+    let (abstract_endpoint, _) = UnixEndpoint::try_abstract_for_display(display, None)?
         .expect("Xvfb started with an abstract listener");
     let opener: X11SocketOpener = Arc::new(move || UnixStream::connect(&filesystem_path));
 

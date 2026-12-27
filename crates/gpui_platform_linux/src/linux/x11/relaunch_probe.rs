@@ -10,6 +10,7 @@ use super::{
 
 /// Finds the endpoint reached by an automatic or TCP selector. A TCP endpoint is returned only
 /// if its address and server both match the supplied verifier.
+/// The filesystem opener must also honor the deadline.
 pub fn probe_x11_relaunch_endpoint(
     selector: &str,
     opener: X11SocketOpener,
