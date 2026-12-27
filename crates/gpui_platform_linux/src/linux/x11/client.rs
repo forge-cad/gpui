@@ -191,6 +191,7 @@ pub struct X11ClientState {
     registrations: Vec<RegistrationToken>,
     /// The environment this connection was made in, without its activation token.
     graphical_environment: GraphicalEnvironment,
+    selected_transport: Option<gpui::X11Transport>,
 
     pub(crate) last_click: Instant,
     pub(crate) last_mouse_button: Option<MouseButton>,
@@ -486,6 +487,7 @@ impl X11Connection {
             .reply()
             .context("Failed to initialize cursor theme handler")?;
 
+        let selected_transport = clipboard_endpoint.transport();
         let clipboard = Clipboard::new(clipboard_endpoint, &xcb_connection, x_root_index)
             .context("Failed to initialize clipboard")?;
 
@@ -527,6 +529,7 @@ impl X11Connection {
 
                 xkb_context,
                 xcb_connection,
+                selected_transport,
                 xkb_device_id,
                 client_side_decorations_supported,
                 x_root_index,
@@ -651,6 +654,13 @@ impl X11Client {
 
     pub(crate) fn has_windows(&self) -> bool {
         !self.0.borrow().windows.is_empty()
+    }
+
+    pub(crate) fn selected_transport(&self) -> anyhow::Result<gpui::X11Transport> {
+        self.0
+            .borrow()
+            .selected_transport
+            .context("the X11 connection was not attached with a numbered socket opener")
     }
 
     pub(crate) fn uses_filesystem_socket(&self) -> anyhow::Result<bool> {

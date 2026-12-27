@@ -2,7 +2,7 @@ use std::{io, os::unix::net::UnixStream, sync::Arc};
 #[cfg(target_os = "linux")]
 use std::{os::linux::net::SocketAddrExt as _, os::unix::net::SocketAddr as UnixAddr};
 
-use gpui::X11SocketOpener;
+use gpui::{X11SocketOpener, X11Transport};
 
 pub(super) enum UnixEndpoint {
     Filesystem(X11SocketOpener),
@@ -11,6 +11,14 @@ pub(super) enum UnixEndpoint {
 }
 
 impl UnixEndpoint {
+    pub(super) fn transport(&self) -> X11Transport {
+        match self {
+            Self::Filesystem(_) => X11Transport::Filesystem,
+            #[cfg(target_os = "linux")]
+            Self::Abstract(_) => X11Transport::Abstract,
+        }
+    }
+
     pub(super) fn open(&self) -> io::Result<UnixStream> {
         match self {
             Self::Filesystem(open) => open(),

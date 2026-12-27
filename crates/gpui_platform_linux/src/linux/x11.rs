@@ -1,3 +1,4 @@
+mod automatic_transport;
 mod client;
 mod clipboard;
 mod clipboard_endpoint;
@@ -10,6 +11,7 @@ mod window;
 mod xauthority;
 mod xim_handler;
 
+pub use self::automatic_transport::probe_automatic_x11_transport;
 #[cfg(target_os = "linux")]
 pub use self::unix_endpoint::x11_abstract_socket_available;
 pub(crate) use client::*;

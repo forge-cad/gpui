@@ -86,6 +86,17 @@ pub use app_menu::*;
 pub use keyboard::*;
 pub use keystroke::*;
 
+/// The transport selected when attaching to a numbered X11 display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum X11Transport {
+    /// A named filesystem socket, opened through the supplied socket opener.
+    Filesystem,
+    /// A Linux abstract Unix socket for the display number.
+    Abstract,
+    /// The numeric peer of the TCP connection.
+    Tcp(std::net::SocketAddr),
+}
+
 /// Whether the platform is presenting a window's frames.
 ///
 /// This is about presentation, not the window's shown/hidden state: a shown
@@ -645,6 +656,13 @@ pub trait Platform: 'static {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     fn x11_uses_filesystem_socket(&self) -> anyhow::Result<bool> {
         Err(anyhow::anyhow!("this platform has no X11 connection"))
+    }
+    /// Reports the transport selected for a numbered X11 display attachment.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn x11_selected_transport(&self) -> anyhow::Result<X11Transport> {
+        Err(anyhow::anyhow!(
+            "this platform has no numbered X11 connection"
+        ))
     }
     fn app_path(&self) -> Result<PathBuf>;
     fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf>;

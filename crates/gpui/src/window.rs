@@ -1929,6 +1929,7 @@ impl Window {
     pub(crate) fn new(
         handle: AnyWindowHandle,
         options: WindowOptions,
+        can_map: &dyn Fn() -> bool,
         cx: &mut App,
     ) -> Result<Self> {
         let WindowOptions {
@@ -2721,6 +2722,7 @@ impl Window {
             platform_window.set_app_id(&app_id);
         }
 
+        anyhow::ensure!(can_map(), "window mapping was canceled");
         platform_window.map_window().unwrap();
 
         Ok(Window {

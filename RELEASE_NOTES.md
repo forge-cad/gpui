@@ -43,7 +43,9 @@ renames **Unreleased** to the version and date, and starts a new empty
 ### Added
 
 - gpui: Add `App::open_window_if` to check whether a queued native window should still open.
+- gpui: Add `App::open_window_guarded` to recheck whether a window should open immediately before GPUI maps it.
 - gpui_platform_linux: Allow apps to attach to numbered X11 displays with an opener for inspected filesystem sockets. Window and clipboard connections use the same endpoint.
+- gpui_platform_linux: Report the selected transport for numbered X11 attachments and let apps probe the current transport for automatic selectors.
 
 ### Changed
 

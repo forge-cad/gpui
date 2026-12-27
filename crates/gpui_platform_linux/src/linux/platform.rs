@@ -757,6 +757,15 @@ impl Platform for LinuxPlatform {
         connection.uses_filesystem_socket()
     }
 
+    #[cfg(feature = "x11")]
+    fn x11_selected_transport(&self) -> anyhow::Result<gpui::X11Transport> {
+        let connection = self.connection.borrow();
+        let DisplayConnection::X11(connection) = &*connection else {
+            return Err(anyhow!("this platform has no X11 connection"));
+        };
+        connection.selected_transport()
+    }
+
     fn graphical_environment(&self) -> Option<GraphicalEnvironment> {
         self.connection.borrow().graphical_environment()
     }

@@ -16,6 +16,8 @@ mod x11;
 #[cfg(any(feature = "wayland", feature = "x11"))]
 mod xdg_desktop_portal;
 
+#[cfg(feature = "x11")]
+pub use self::x11::probe_automatic_x11_transport;
 #[cfg(all(feature = "x11", target_os = "linux"))]
 pub use self::x11::x11_abstract_socket_available;
 pub use dispatcher::*;

@@ -1,5 +1,6 @@
 use std::{
     ffi::{CString, c_char, c_int, c_void},
+    io,
     net::{SocketAddr, TcpStream},
     os::{
         fd::{AsFd as _, IntoRawFd as _},
@@ -9,13 +10,17 @@ use std::{
 };
 
 use anyhow::{Context as _, bail, ensure};
-use gpui::X11SocketOpener;
+use gpui::{X11SocketOpener, X11Transport};
 use x11rb::{
     connection::Connection as _, reexports::x11rb_protocol::parse_display::parse_display,
     xcb_ffi::XCBConnection,
 };
 
-use super::{unix_endpoint::UnixEndpoint, xauthority::local_authority};
+use super::{
+    automatic_transport::{AutomaticTransport, resolve_automatic_transport},
+    unix_endpoint::UnixEndpoint,
+    xauthority::local_authority,
+};
 
 pub(super) enum ClipboardEndpoint {
     DisplayName(String),
@@ -32,6 +37,14 @@ pub(super) enum ClipboardEndpoint {
 }
 
 impl ClipboardEndpoint {
+    pub(super) fn transport(&self) -> Option<X11Transport> {
+        match self {
+            Self::DisplayName(_) => None,
+            Self::Unix { endpoint, .. } => Some(endpoint.transport()),
+            Self::Tcp { address, .. } => Some(X11Transport::Tcp(*address)),
+        }
+    }
+
     pub(super) fn connect(&self) -> anyhow::Result<(XCBConnection, usize)> {
         match self {
             Self::DisplayName(display) => connect_named(display),
@@ -111,20 +124,27 @@ pub(super) fn connect_window(
         return attach_unix(endpoint.open()?, endpoint, display, screen);
     }
 
-    let automatic_local = parsed.protocol.is_none() && parsed.host.is_empty();
-    if automatic_local {
-        #[cfg(target_os = "linux")]
-        {
-            let endpoint = UnixEndpoint::abstract_for_display(display)?;
-            if let Some(stream) = endpoint.try_open()? {
-                return attach_unix(stream, endpoint, display, screen);
+    if parsed.protocol.is_none() && parsed.host.is_empty() {
+        return match resolve_automatic_transport(display, opener)? {
+            AutomaticTransport::Unix(endpoint, stream) => {
+                attach_unix(stream, endpoint, display, screen)
             }
-        }
-        let endpoint = UnixEndpoint::Filesystem(opener);
-        if let Some(stream) = endpoint.try_open()? {
-            return attach_unix(stream, endpoint, display, screen);
-        }
-    } else if !matches!(
+            AutomaticTransport::Tcp(address) => {
+                let endpoint = ClipboardEndpoint::Tcp {
+                    address,
+                    display,
+                    screen,
+                };
+                let (connection, screen) = endpoint.connect()?;
+                ensure!(
+                    tcp_peer(&connection)? == address,
+                    "X11 fallback connected to a different TCP peer"
+                );
+                Ok((connection, screen, endpoint))
+            }
+        };
+    }
+    if !matches!(
         parsed.protocol.as_deref(),
         None | Some("tcp" | "inet" | "inet6")
     ) {
@@ -146,7 +166,7 @@ pub(super) fn connect_window(
         selector
     };
     let (connection, screen) = connect_named(&tcp_selector)?;
-    let address = TcpStream::from(connection.as_fd().try_clone_to_owned()?).peer_addr()?;
+    let address = tcp_peer(&connection)?;
     Ok((
         connection,
         screen,
@@ -156,6 +176,10 @@ pub(super) fn connect_window(
             screen,
         },
     ))
+}
+
+fn tcp_peer(connection: &XCBConnection) -> io::Result<SocketAddr> {
+    TcpStream::from(connection.as_fd().try_clone_to_owned()?).peer_addr()
 }
 
 fn tcp_display(address: SocketAddr, display: u16, screen: usize) -> String {
