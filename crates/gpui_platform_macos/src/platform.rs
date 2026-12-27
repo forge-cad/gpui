@@ -752,6 +752,15 @@ impl Platform for MacPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> Result<Box<dyn PlatformWindow>> {
+        self.open_window_with_presentation_guard(handle, options, None)
+    }
+
+    fn open_window_with_presentation_guard(
+        &self,
+        handle: AnyWindowHandle,
+        options: WindowParams,
+        can_present: Option<&dyn Fn() -> bool>,
+    ) -> Result<Box<dyn PlatformWindow>> {
         // Native popups are not implemented on macOS yet. Rejecting lets callers fall back to
         // gpui's in-window popovers.
         if let WindowKind::AnchoredPopup(_) = options.kind {
@@ -776,6 +785,7 @@ impl Platform for MacPlatform {
             background_executor,
             renderer_context,
             self.1,
+            can_present,
         )?))
     }
 

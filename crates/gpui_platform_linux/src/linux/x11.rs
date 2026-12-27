@@ -17,8 +17,12 @@ mod tcp_transport;
 mod unix_connect;
 mod unix_endpoint;
 mod window;
+#[cfg(all(test, target_os = "linux"))]
+mod window_tests;
 mod xauthority;
 mod xim_handler;
+#[cfg(all(test, target_os = "linux"))]
+mod xvfb;
 
 pub use self::automatic_transport::{probe_automatic_x11_endpoint, probe_automatic_x11_transport};
 pub use self::relaunch_probe::probe_x11_relaunch_endpoint;

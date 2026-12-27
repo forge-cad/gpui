@@ -2,8 +2,6 @@
 mod abstract_relay;
 #[path = "clipboard_tests/socket_redirect.rs"]
 mod socket_redirect;
-#[path = "clipboard_tests/xvfb.rs"]
-mod xvfb;
 
 use std::{
     env, fs,
@@ -32,9 +30,10 @@ use super::{
 use crate::linux::x11::{
     clipboard_endpoint::{ClipboardEndpoint, connect_window},
     unix_endpoint::UnixEndpoint,
+    xvfb::Xvfb,
 };
 
-use self::{abstract_relay::relay_abstract_socket, socket_redirect::SocketRedirect, xvfb::Xvfb};
+use self::{abstract_relay::relay_abstract_socket, socket_redirect::SocketRedirect};
 
 static CLIPBOARD_TEST: Mutex<()> = parking_lot::const_mutex(());
 

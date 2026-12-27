@@ -1984,7 +1984,7 @@ impl Window {
                 .map(Window::window_bounds);
             default_bounds(active_window_bounds, display.as_deref())
         });
-        let mut platform_window = cx.platform.open_window(
+        let mut platform_window = cx.platform.open_window_with_presentation_guard(
             handle,
             WindowParams {
                 bounds: window_bounds.get_bounds(),
@@ -2005,6 +2005,7 @@ impl Window {
                 #[cfg(target_os = "macos")]
                 use_display_p3,
             },
+            can_map.as_deref(),
         )?;
 
         let tab_bar_visible = platform_window.tab_bar_visible();
@@ -2726,7 +2727,7 @@ impl Window {
             anyhow::ensure!(can_map(), "window mapping was canceled");
             platform_window.set_initial_presentation_guard(can_map);
         }
-        platform_window.map_window().unwrap();
+        platform_window.map_window()?;
 
         Ok(Window {
             handle,

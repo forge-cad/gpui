@@ -491,6 +491,17 @@ pub trait Platform: 'static {
         options: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>>;
 
+    /// Opens a native window, checking the guard before any presentation during creation.
+    /// Backends that defer presentation use the check at mapping or initial configure.
+    fn open_window_with_presentation_guard(
+        &self,
+        handle: AnyWindowHandle,
+        options: WindowParams,
+        _can_present: Option<&dyn Fn() -> bool>,
+    ) -> anyhow::Result<Box<dyn PlatformWindow>> {
+        self.open_window(handle, options)
+    }
+
     /// Returns the appearance of the application's windows.
     fn window_appearance(&self) -> WindowAppearance;
 

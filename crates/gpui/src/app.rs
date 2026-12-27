@@ -1845,8 +1845,8 @@ impl App {
         })
     }
 
-    /// Checks `can_open` when queued creation starts and again before GPUI maps the window.
-    /// The second check can prevent visibility on platforms that defer mapping, such as X11.
+    /// Checks `can_open` when queued creation starts and before initial presentation on
+    /// macOS, Windows, X11, and Wayland.
     pub fn open_window_guarded<V: 'static + Render>(
         &mut self,
         options: crate::WindowOptions,

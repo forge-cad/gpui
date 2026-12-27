@@ -56,6 +56,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
+- gpui: Return native window mapping errors to the caller and check guarded opens before showing a window on macOS and Windows.
 - gpui_platform_linux: Honor `inet/` and `inet6/` when selecting an X11 TCP endpoint and bound abstract Unix connects during X11 relaunch probes.
 - gpui_platform_linux: Keep X11 clipboard reads on the attached server and use libxcb authentication for TCP clipboard connections.
 - gpui: `#[gpui::bench]`, `bench_group!`, and `bench_main!` reach Criterion through gpui, so a benchmark crate no longer needs its own `criterion` dependency to use them. ([#286](https://github.com/zed-industries/gpui/pull/286))

@@ -777,7 +777,17 @@ impl Platform for WindowsPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> Result<Box<dyn PlatformWindow>> {
-        let window = WindowsWindow::new(handle, options, self.generate_creation_info()?)?;
+        self.open_window_with_presentation_guard(handle, options, None)
+    }
+
+    fn open_window_with_presentation_guard(
+        &self,
+        handle: AnyWindowHandle,
+        options: WindowParams,
+        can_present: Option<&dyn Fn() -> bool>,
+    ) -> Result<Box<dyn PlatformWindow>> {
+        let window =
+            WindowsWindow::new(handle, options, self.generate_creation_info()?, can_present)?;
         let handle = window.get_raw_handle();
         self.raw_window_handles.write().push(TrackedWindow {
             handle: handle.into(),

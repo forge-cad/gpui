@@ -448,6 +448,7 @@ impl WindowsWindow {
         handle: AnyWindowHandle,
         params: WindowParams,
         creation_info: WindowCreationInfo,
+        can_present: Option<&dyn Fn() -> bool>,
     ) -> Result<Self> {
         // Native popups are not implemented on Windows yet. Rejecting lets callers fall back to
         // gpui's in-window popovers.
@@ -587,20 +588,25 @@ impl WindowsWindow {
         this.state.border_offset.update(hwnd)?;
         let placement =
             retrieve_window_placement(hwnd, display, params.bounds, &this.state.border_offset)?;
+        let window = Self { inner: this };
         if params.show {
             let mut placement = placement;
             if !params.focus {
                 placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
             }
+            anyhow::ensure!(
+                can_present.is_none_or(|check| check()),
+                "window presentation was canceled"
+            );
             unsafe { SetWindowPlacement(hwnd, &placement)? };
         } else {
-            this.state.initial_placement.set(Some(WindowOpenStatus {
+            window.state.initial_placement.set(Some(WindowOpenStatus {
                 placement,
                 state: WindowOpenState::Windowed,
             }));
         }
 
-        Ok(Self { inner: this })
+        Ok(window)
     }
 }
 
