@@ -1,6 +1,5 @@
 use std::{
     ffi::{CString, c_char, c_int, c_void},
-    io,
     net::{SocketAddr, TcpStream},
     os::{
         fd::{AsFd as _, IntoRawFd as _},
@@ -8,15 +7,11 @@ use std::{
     },
     ptr,
 };
-#[cfg(target_os = "linux")]
-use std::{os::linux::net::SocketAddrExt as _, os::unix::net::SocketAddr as UnixAddr};
 
 use anyhow::{Context as _, bail, ensure};
 use gpui::X11SocketOpener;
 use x11rb::{
-    connection::Connection as _,
-    reexports::x11rb_protocol::{parse_display::parse_display, xauth::get_auth},
-    rust_connection::{DefaultStream, RustConnection},
+    connection::Connection as _, reexports::x11rb_protocol::parse_display::parse_display,
     xcb_ffi::XCBConnection,
 };
 
@@ -37,34 +32,23 @@ pub(super) enum ClipboardEndpoint {
 }
 
 impl ClipboardEndpoint {
-    pub(super) fn connect(&self) -> anyhow::Result<(RustConnection, usize)> {
-        let (stream, screen, auth) = match self {
-            Self::DisplayName(display) => return Ok(RustConnection::connect(Some(display))?),
+    pub(super) fn connect(&self) -> anyhow::Result<(XCBConnection, usize)> {
+        match self {
+            Self::DisplayName(display) => connect_named(display),
             Self::Unix {
                 endpoint,
                 display,
                 screen,
             } => {
-                let (stream, _) = DefaultStream::from_unix_stream(endpoint.open()?)?;
-                let auth = local_authority(u32::from(*display))
-                    .map(|(name, data)| (name.to_bytes().to_vec(), data));
-                (stream, *screen, auth)
+                let connection = connect_unix(endpoint.open()?, *display, *screen)?;
+                Ok((connection, *screen))
             }
             Self::Tcp {
                 address,
                 display,
                 screen,
-            } => {
-                let (stream, (family, host)) =
-                    DefaultStream::from_tcp_stream(TcpStream::connect(address)?)?;
-                let auth = get_auth(family, &host, *display).unwrap_or(None);
-                (stream, *screen, auth)
-            }
-        };
-        let (name, data) = auth.unwrap_or_default();
-        let connection =
-            RustConnection::connect_to_stream_with_auth_info(stream, screen, name, data)?;
-        Ok((connection, screen))
+            } => connect_named(&tcp_display(*address, *display, *screen)),
+        }
     }
 
     pub(super) fn can_share(&self, other: &Self) -> bool {
@@ -124,22 +108,21 @@ pub(super) fn connect_window(
 
     if parsed.protocol.as_deref() == Some("unix") {
         let endpoint = UnixEndpoint::Filesystem(opener);
-        return connect_unix(endpoint.open()?, endpoint, display, screen);
+        return attach_unix(endpoint.open()?, endpoint, display, screen);
     }
 
     let automatic_local = parsed.protocol.is_none() && parsed.host.is_empty();
     if automatic_local {
         #[cfg(target_os = "linux")]
         {
-            let address = UnixAddr::from_abstract_name(format!("/tmp/.X11-unix/X{display}"))?;
-            let endpoint = UnixEndpoint::Abstract(address);
-            if let Some(stream) = try_local(&endpoint)? {
-                return connect_unix(stream, endpoint, display, screen);
+            let endpoint = UnixEndpoint::abstract_for_display(display)?;
+            if let Some(stream) = endpoint.try_open()? {
+                return attach_unix(stream, endpoint, display, screen);
             }
         }
         let endpoint = UnixEndpoint::Filesystem(opener);
-        if let Some(stream) = try_local(&endpoint)? {
-            return connect_unix(stream, endpoint, display, screen);
+        if let Some(stream) = endpoint.try_open()? {
+            return attach_unix(stream, endpoint, display, screen);
         }
     } else if !matches!(
         parsed.protocol.as_deref(),
@@ -175,19 +158,14 @@ pub(super) fn connect_window(
     ))
 }
 
-fn try_local(endpoint: &UnixEndpoint) -> io::Result<Option<UnixStream>> {
-    match endpoint.open() {
-        Ok(stream) => Ok(Some(stream)),
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-            ) =>
-        {
-            Ok(None)
-        }
-        Err(error) => Err(error),
-    }
+fn tcp_display(address: SocketAddr, display: u16, screen: usize) -> String {
+    // A numeric selector keeps libxcb's authentication support and the original TCP peer.
+    let endpoint = address.to_string();
+    let (host, _) = endpoint
+        .rsplit_once(':')
+        .expect("SocketAddr includes a port");
+    let protocol = if address.is_ipv4() { "inet" } else { "inet6" };
+    format!("{protocol}/{host}:{display}.{screen}")
 }
 
 fn connect_named(selector: &str) -> anyhow::Result<(XCBConnection, usize)> {
@@ -195,12 +173,25 @@ fn connect_named(selector: &str) -> anyhow::Result<(XCBConnection, usize)> {
     Ok(XCBConnection::connect(Some(&name))?)
 }
 
-fn connect_unix(
+fn attach_unix(
     stream: UnixStream,
     endpoint: UnixEndpoint,
     display: u16,
     screen: usize,
 ) -> anyhow::Result<(XCBConnection, usize, ClipboardEndpoint)> {
+    let connection = connect_unix(stream, display, screen)?;
+    Ok((
+        connection,
+        screen,
+        ClipboardEndpoint::Unix {
+            endpoint,
+            display,
+            screen,
+        },
+    ))
+}
+
+fn connect_unix(stream: UnixStream, display: u16, screen: usize) -> anyhow::Result<XCBConnection> {
     let credentials = local_authority(u32::from(display));
     let mut auth = if let Some((name, data)) = &credentials {
         Some(XcbAuthInfo {
@@ -228,15 +219,7 @@ fn connect_unix(
         screen < connection.setup().roots.len(),
         "X11 screen {screen} does not exist"
     );
-    Ok((
-        connection,
-        screen,
-        ClipboardEndpoint::Unix {
-            endpoint,
-            display,
-            screen,
-        },
-    ))
+    Ok(connection)
 }
 
 #[repr(C)]

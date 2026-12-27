@@ -1,6 +1,8 @@
 mod client;
 mod clipboard;
 mod clipboard_endpoint;
+mod clipboard_marker;
+mod clipboard_requestor;
 mod display;
 mod event;
 mod unix_endpoint;
@@ -8,6 +10,8 @@ mod window;
 mod xauthority;
 mod xim_handler;
 
+#[cfg(target_os = "linux")]
+pub use self::unix_endpoint::x11_abstract_socket_available;
 pub(crate) use client::*;
 pub(crate) use clipboard::wait_for_clipboard_handovers;
 pub(crate) use display::*;

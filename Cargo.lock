@@ -2362,6 +2362,7 @@ dependencies = [
  "smallvec",
  "smol",
  "strum",
+ "tempfile",
  "url",
  "uuid",
  "wayland-backend",

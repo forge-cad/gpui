@@ -486,8 +486,8 @@ impl X11Connection {
             .reply()
             .context("Failed to initialize cursor theme handler")?;
 
-        let clipboard =
-            Clipboard::new(clipboard_endpoint).context("Failed to initialize clipboard")?;
+        let clipboard = Clipboard::new(clipboard_endpoint, &xcb_connection, x_root_index)
+            .context("Failed to initialize clipboard")?;
 
         let screen = &xcb_connection.setup().roots[x_root_index];
         let compositor_gpu = detect_compositor_gpu(&xcb_connection, screen);

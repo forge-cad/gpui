@@ -1811,6 +1811,16 @@ impl App {
         options: crate::WindowOptions,
         build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
     ) -> Task<anyhow::Result<WindowHandle<V>>> {
+        self.open_window_if(options, || true, build_root_view)
+    }
+
+    /// Opens a window if `can_open` still returns true when the queued creation starts.
+    pub fn open_window_if<V: 'static + Render>(
+        &mut self,
+        options: crate::WindowOptions,
+        can_open: impl FnOnce() -> bool + 'static,
+        build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
+    ) -> Task<anyhow::Result<WindowHandle<V>>> {
         if self.quitting {
             return Task::ready(Err(anyhow::anyhow!("app is quitting")));
         }
@@ -1819,6 +1829,7 @@ impl App {
                 if cx.quitting {
                     anyhow::bail!("app is quitting");
                 }
+                anyhow::ensure!(can_open(), "window creation was canceled");
                 cx.open_window_sync(options, build_root_view)
             })
         })
@@ -4203,6 +4214,35 @@ mod test {
         );
         assert!(cx.windows().is_empty());
         cx.update(|cx| cx.quitting = false);
+    }
+
+    #[gpui::test]
+    async fn open_window_if_rechecks_a_queued_request(cx: &mut TestAppContext) {
+        let live = std::rc::Rc::new(std::cell::Cell::new(true));
+        let pending = cx.update(|app| {
+            let live = live.clone();
+            app.open_window_if::<Empty>(
+                WindowOptions::default(),
+                move || live.get(),
+                |_, _| panic!("a canceled request must not build a view"),
+            )
+        });
+        live.set(false);
+        assert_eq!(
+            pending.await.unwrap_err().to_string(),
+            "window creation was canceled"
+        );
+        assert!(cx.windows().is_empty());
+
+        let next = cx.update(|app| {
+            app.open_window_if(
+                WindowOptions::default(),
+                || true,
+                |_, app| app.new(|_| Empty),
+            )
+        });
+        assert!(next.await.is_ok());
+        assert_eq!(cx.windows().len(), 1);
     }
 
     #[gpui::test]

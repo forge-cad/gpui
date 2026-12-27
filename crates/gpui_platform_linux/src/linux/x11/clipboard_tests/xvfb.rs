@@ -10,19 +10,14 @@ pub(super) struct Xvfb(Child);
 
 impl Xvfb {
     pub(super) fn start(screen: &str) -> anyhow::Result<(Self, u16)> {
+        Self::start_with_args(screen, &["-ac", "-nolisten", "tcp"])
+    }
+
+    pub(super) fn start_with_args(screen: &str, args: &[&str]) -> anyhow::Result<(Self, u16)> {
         let mut server = Self(
             Command::new("Xvfb")
-                .args([
-                    "-displayfd",
-                    "1",
-                    "-screen",
-                    "0",
-                    screen,
-                    "-ac",
-                    "-nolisten",
-                    "tcp",
-                    "-noreset",
-                ])
+                .args(["-displayfd", "1", "-screen", "0", screen, "-noreset"])
+                .args(args)
                 .stdout(Stdio::piped())
                 .spawn()?,
         );
