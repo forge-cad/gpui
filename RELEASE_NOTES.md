@@ -46,6 +46,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: Add `App::open_window_guarded` to recheck whether a window should open immediately before GPUI maps it.
 - gpui_platform_linux: Allow apps to attach to numbered X11 displays with an opener for inspected filesystem sockets. Window and clipboard connections use the same endpoint.
 - gpui_platform_linux: Report the selected transport for numbered X11 attachments and let apps probe the current transport for automatic selectors.
+- gpui_platform_linux: Add `probe_named_x11_peer` to check the TCP peer a named display selects before starting X11 setup.
 
 ### Changed
 

@@ -18,6 +18,7 @@ use x11rb::{
 
 use super::{
     automatic_transport::{AutomaticTransport, resolve_automatic_transport},
+    tcp_transport::resolve_named_tcp_peer,
     unix_endpoint::UnixEndpoint,
     xauthority::local_authority,
 };
@@ -124,58 +125,27 @@ pub(super) fn connect_window(
         return attach_unix(endpoint.open()?, endpoint, display, screen);
     }
 
-    if parsed.protocol.is_none() && parsed.host.is_empty() {
-        return match resolve_automatic_transport(display, opener)? {
+    let address = if parsed.protocol.is_none() && parsed.host.is_empty() {
+        match resolve_automatic_transport(display, opener)? {
             AutomaticTransport::Unix(endpoint, stream) => {
-                attach_unix(stream, endpoint, display, screen)
+                return attach_unix(stream, endpoint, display, screen);
             }
-            AutomaticTransport::Tcp(address) => {
-                let endpoint = ClipboardEndpoint::Tcp {
-                    address,
-                    display,
-                    screen,
-                };
-                let (connection, screen) = endpoint.connect()?;
-                ensure!(
-                    tcp_peer(&connection)? == address,
-                    "X11 fallback connected to a different TCP peer"
-                );
-                Ok((connection, screen, endpoint))
-            }
-        };
-    }
-    if !matches!(
-        parsed.protocol.as_deref(),
-        None | Some("tcp" | "inet" | "inet6")
-    ) {
-        bail!("unsupported X11 transport in {selector:?}");
-    }
-
-    ensure!(
-        parsed.host != "unix",
-        "expected an explicit Unix X11 selector"
-    );
-    ensure!(
-        display.checked_add(6000).is_some(),
-        "X11 display has no TCP port"
-    );
-    let tcp_selector = if parsed.host.is_empty() {
-        let protocol = parsed.protocol.as_deref().unwrap_or("tcp");
-        format!("{protocol}/localhost:{display}.{screen}")
+            AutomaticTransport::Tcp(address) => address,
+        }
     } else {
-        selector
+        resolve_named_tcp_peer(&parsed)?
     };
-    let (connection, screen) = connect_named(&tcp_selector)?;
-    let address = tcp_peer(&connection)?;
-    Ok((
-        connection,
+    let endpoint = ClipboardEndpoint::Tcp {
+        address,
+        display,
         screen,
-        ClipboardEndpoint::Tcp {
-            address,
-            display,
-            screen,
-        },
-    ))
+    };
+    let (connection, screen) = endpoint.connect()?;
+    ensure!(
+        tcp_peer(&connection)? == address,
+        "X11 connected to a different TCP peer"
+    );
+    Ok((connection, screen, endpoint))
 }
 
 fn tcp_peer(connection: &XCBConnection) -> io::Result<SocketAddr> {
