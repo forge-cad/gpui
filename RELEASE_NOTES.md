@@ -48,6 +48,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui_platform_linux: Report the selected transport for numbered X11 attachments and let apps probe the current transport for automatic selectors.
 - gpui_platform_linux: Add `probe_named_x11_peer` to check the TCP peer a named display selects before starting X11 setup.
 - gpui: Add `Window::wait_for_initial_configure` so apps can wait for the first Wayland configure.
+- gpui: Add `Window::wait_for_first_frame_submission` so apps can wait for the first Wayland buffer submission.
 - gpui_platform_linux: Report and verify the listener identity for numbered abstract X11 attachments and endpoint probes.
 - gpui_platform_linux: Verify the server behind a TCP relaunch using a bounded, credential-free X11 connection.
 - gpui_platform_linux: Add `connect_x11_unix_before` for deadline-aware Linux Unix socket opens.
@@ -56,6 +57,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
+- gpui_platform_linux: Recheck guarded Wayland opens before submitting their first buffer, including after rendering retries.
 - gpui: Return native window mapping errors to the caller and check guarded opens before showing a window on macOS and Windows.
 - gpui_platform_linux: Honor `inet/` and `inet6/` when selecting an X11 TCP endpoint and bound abstract Unix connects during X11 relaunch probes.
 - gpui_platform_linux: Keep X11 clipboard reads on the attached server and use libxcb authentication for TCP clipboard connections.

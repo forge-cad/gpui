@@ -1088,6 +1088,15 @@ impl WgpuRenderer {
     }
 
     pub fn draw(&mut self, scene: &Scene) -> bool {
+        self.draw_with_presentation_guard(scene, || true)
+    }
+
+    /// Draws a frame and checks the guard immediately before handing it to the surface.
+    pub fn draw_with_presentation_guard(
+        &mut self,
+        scene: &Scene,
+        can_present: impl FnOnce() -> bool,
+    ) -> bool {
         #[cfg(target_family = "wasm")]
         if self.device_lost() {
             if matches!(self.state, RendererState::Ready { .. }) {
@@ -1167,6 +1176,9 @@ impl WgpuRenderer {
             return false;
         }
 
+        if !can_present() {
+            return false;
+        }
         core.resources.queue.present(frame);
         #[cfg(not(target_family = "wasm"))]
         if core.atlas.take_dropped_textures() {

@@ -2959,6 +2959,12 @@ impl Window {
         self.platform_window.wait_for_initial_configure()
     }
 
+    /// Waits for the client to submit the first frame on Wayland. Other backends
+    /// complete immediately. Await this task outside the window update.
+    pub fn wait_for_first_frame_submission(&self) -> Task<anyhow::Result<()>> {
+        self.platform_window.wait_for_first_frame_submission()
+    }
+
     /// Whether the platform is presenting this window's frames (see
     /// [`WindowVisibility`]).
     pub fn visibility(&self) -> WindowVisibility {

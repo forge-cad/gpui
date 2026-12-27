@@ -1566,6 +1566,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn wait_for_initial_configure(&self) -> Task<anyhow::Result<()>> {
         Task::ready(Ok(()))
     }
+    /// Waits for the first buffer submission on backends with asynchronous initial presentation.
+    fn wait_for_first_frame_submission(&self) -> Task<anyhow::Result<()>> {
+        Task::ready(Ok(()))
+    }
     fn map_window(&mut self) -> anyhow::Result<()> {
         Ok(())
     }
