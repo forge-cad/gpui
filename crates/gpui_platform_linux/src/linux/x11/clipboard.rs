@@ -945,6 +945,11 @@ pub(crate) struct Clipboard {
 }
 
 impl Clipboard {
+    pub(super) fn tcp_verifier(&self) -> gpui::X11TcpVerifier {
+        let marker = self.inner.marker;
+        Arc::new(move |stream, screen, deadline| marker.verify_tcp(stream, screen, deadline))
+    }
+
     /// Returns the process's clipboard for the selected endpoint.
     pub(super) fn new(
         endpoint: ClipboardEndpoint,

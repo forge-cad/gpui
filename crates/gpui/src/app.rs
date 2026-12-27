@@ -1497,6 +1497,12 @@ impl App {
         self.platform.x11_selected_endpoint()
     }
 
+    /// Snapshots a verifier for the attached X11 server for use on a background thread.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn x11_tcp_verifier(&self) -> anyhow::Result<crate::X11TcpVerifier> {
+        self.platform.x11_tcp_verifier()
+    }
+
     /// Switches to Wayland using an already connected stream.
     /// The environment describes the session for applications launched by GPUI.
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]

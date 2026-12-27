@@ -766,6 +766,15 @@ impl Platform for LinuxPlatform {
         connection.selected_endpoint()
     }
 
+    #[cfg(feature = "x11")]
+    fn x11_tcp_verifier(&self) -> anyhow::Result<gpui::X11TcpVerifier> {
+        let connection = self.connection.borrow();
+        let DisplayConnection::X11(connection) = &*connection else {
+            return Err(anyhow!("this platform has no X11 connection"));
+        };
+        Ok(connection.tcp_verifier())
+    }
+
     fn graphical_environment(&self) -> Option<GraphicalEnvironment> {
         self.connection.borrow().graphical_environment()
     }

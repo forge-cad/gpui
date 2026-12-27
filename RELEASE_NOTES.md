@@ -49,6 +49,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui_platform_linux: Add `probe_named_x11_peer` to check the TCP peer a named display selects before starting X11 setup.
 - gpui: Add `Window::wait_for_initial_configure` so apps can wait for the first Wayland configure.
 - gpui_platform_linux: Report and verify the listener identity for numbered abstract X11 attachments and endpoint probes.
+- gpui_platform_linux: Verify the server behind a TCP relaunch using a bounded, credential-free X11 connection.
 
 ### Changed
 

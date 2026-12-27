@@ -18,7 +18,7 @@ use x11rb::{
 
 use super::{
     automatic_transport::{AutomaticTransport, resolve_automatic_transport},
-    tcp_transport::resolve_named_tcp_peer,
+    tcp_transport::connect_named_tcp,
     unix_endpoint::UnixEndpoint,
     xauthority::local_authority,
 };
@@ -125,16 +125,18 @@ pub(super) fn connect_window(
         return attach_unix(endpoint.open()?, endpoint, display, screen);
     }
 
-    let address = if parsed.protocol.is_none() && parsed.host.is_empty() {
-        match resolve_automatic_transport(display, opener)? {
+    let stream = if parsed.protocol.is_none() && parsed.host.is_empty() {
+        match resolve_automatic_transport(display, opener, None)? {
             AutomaticTransport::Unix(endpoint, stream) => {
                 return attach_unix(stream, endpoint, display, screen);
             }
-            AutomaticTransport::Tcp(address) => address,
+            AutomaticTransport::Tcp(stream) => stream,
         }
     } else {
-        resolve_named_tcp_peer(&parsed)?
+        connect_named_tcp(&parsed, None)?
     };
+    let address = stream.peer_addr()?;
+    drop(stream);
     let endpoint = ClipboardEndpoint::Tcp {
         address,
         display,

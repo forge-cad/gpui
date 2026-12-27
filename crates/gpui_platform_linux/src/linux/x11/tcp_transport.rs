@@ -3,6 +3,7 @@ use std::{
     io,
     net::{SocketAddr, SocketAddrV4, SocketAddrV6, TcpStream},
     ptr,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, ensure};
@@ -14,10 +15,13 @@ use x11rb::reexports::x11rb_protocol::parse_display::{
 /// The probe drops the stream before starting X11 setup or authentication.
 pub fn probe_named_x11_peer(selector: &str) -> anyhow::Result<SocketAddr> {
     let parsed = parse_display_with_file_exists_callback(selector, |_| false)?;
-    resolve_named_tcp_peer(&parsed)
+    Ok(connect_named_tcp(&parsed, None)?.peer_addr()?)
 }
 
-pub(super) fn resolve_named_tcp_peer(parsed: &ParsedDisplay) -> anyhow::Result<SocketAddr> {
+pub(super) fn connect_named_tcp(
+    parsed: &ParsedDisplay,
+    deadline: Option<Instant>,
+) -> anyhow::Result<TcpStream> {
     let tcp = match parsed.protocol.as_deref() {
         None => !parsed.host.is_empty(),
         Some("tcp" | "inet" | "inet6") => true,
@@ -35,11 +39,12 @@ pub(super) fn resolve_named_tcp_peer(parsed: &ParsedDisplay) -> anyhow::Result<S
         .and_then(|host| host.strip_suffix(']'))
     {
         let literal = CString::new(literal)?;
-        return resolve_tcp_peer(
+        return connect_tcp(
             &literal,
             parsed.display,
             libc::AF_INET6,
             libc::AI_NUMERICHOST,
+            deadline,
         );
     }
     let host = if host.is_empty() {
@@ -47,22 +52,46 @@ pub(super) fn resolve_named_tcp_peer(parsed: &ParsedDisplay) -> anyhow::Result<S
     } else {
         CString::new(host.as_str())?
     };
-    resolve_tcp_peer(&host, parsed.display, libc::AF_UNSPEC, 0)
+    connect_tcp(&host, parsed.display, libc::AF_UNSPEC, 0, deadline)
 }
 
-pub(super) fn resolve_tcp_peer(
+pub(super) fn connect_tcp(
     host: &CStr,
     display: u16,
     family: libc::c_int,
     flags: libc::c_int,
-) -> anyhow::Result<SocketAddr> {
+    deadline: Option<Instant>,
+) -> anyhow::Result<TcpStream> {
     let port = display
         .checked_add(6000)
         .context("X11 display has no TCP port")?;
+    if let Some(deadline) = deadline {
+        remaining_probe_time(deadline)?;
+    }
     let addresses = tcp_addresses(host, port, family, flags)?;
-    let stream = TcpStream::connect(addresses.as_slice())
-        .with_context(|| format!("connect to X11 port {port} on {}", host.to_string_lossy()))?;
-    Ok(stream.peer_addr()?)
+    match deadline {
+        Some(deadline) => connect_before(&addresses, deadline),
+        None => TcpStream::connect(addresses.as_slice()),
+    }
+    .with_context(|| format!("connect to X11 port {port} on {}", host.to_string_lossy()))
+}
+
+fn connect_before(addresses: &[SocketAddr], deadline: Instant) -> io::Result<TcpStream> {
+    let mut last_error = io::Error::new(io::ErrorKind::AddrNotAvailable, "no X11 addresses");
+    for address in addresses {
+        match TcpStream::connect_timeout(address, remaining_probe_time(deadline)?) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
+}
+
+pub(super) fn remaining_probe_time(deadline: Instant) -> io::Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|duration| !duration.is_zero())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "X11 probe deadline expired"))
 }
 
 fn tcp_addresses(

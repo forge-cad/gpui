@@ -663,6 +663,10 @@ impl X11Client {
             .context("the X11 connection was not attached with a numbered socket opener")
     }
 
+    pub(crate) fn tcp_verifier(&self) -> gpui::X11TcpVerifier {
+        self.0.borrow().clipboard.tcp_verifier()
+    }
+
     pub(crate) fn uses_filesystem_socket(&self) -> anyhow::Result<bool> {
         // SAFETY: An all-zero sockaddr_un is valid to initialize.
         let mut peer: libc::sockaddr_un = unsafe { std::mem::zeroed() };

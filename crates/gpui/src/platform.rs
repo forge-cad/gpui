@@ -400,6 +400,12 @@ pub use platform_info::{OperatingSystem, PlatformInfo, PlatformTarget};
 pub type X11SocketOpener =
     Arc<dyn Fn() -> std::io::Result<std::os::unix::net::UnixStream> + Send + Sync>;
 
+/// A read-only test of whether a connected TCP stream reaches the attached X11 server.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub type X11TcpVerifier = Arc<
+    dyn Fn(std::net::TcpStream, usize, std::time::Instant) -> anyhow::Result<bool> + Send + Sync,
+>;
+
 #[expect(missing_docs)]
 pub trait Platform: 'static {
     /// Returns the host OS and application target reported by this backend.
@@ -662,6 +668,11 @@ pub trait Platform: 'static {
         Err(anyhow::anyhow!(
             "this platform has no numbered X11 connection"
         ))
+    }
+    /// Snapshots the verifier for the currently attached X11 server.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn x11_tcp_verifier(&self) -> anyhow::Result<X11TcpVerifier> {
+        Err(anyhow::anyhow!("this platform has no X11 connection"))
     }
     fn app_path(&self) -> Result<PathBuf>;
     fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf>;

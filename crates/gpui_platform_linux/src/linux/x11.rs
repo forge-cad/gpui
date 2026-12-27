@@ -6,8 +6,10 @@ mod clipboard;
 mod clipboard_endpoint;
 mod clipboard_marker;
 mod clipboard_requestor;
+mod deadline_stream;
 mod display;
 mod event;
+mod relaunch_probe;
 #[cfg(target_os = "linux")]
 mod socket_diag;
 mod tcp_transport;
@@ -17,6 +19,7 @@ mod xauthority;
 mod xim_handler;
 
 pub use self::automatic_transport::{probe_automatic_x11_endpoint, probe_automatic_x11_transport};
+pub use self::relaunch_probe::probe_x11_relaunch_endpoint;
 pub use self::tcp_transport::probe_named_x11_peer;
 #[cfg(target_os = "linux")]
 pub use self::unix_endpoint::x11_abstract_socket_available;
