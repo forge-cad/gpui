@@ -46,16 +46,12 @@ fn windows_and_clipboard_use_the_same_transport() -> anyhow::Result<()> {
     let (_filesystem_server, other_display) = Xvfb::start("1024x768x24")?;
     let filesystem_path = socket_path(other_display);
     let _redirect = SocketRedirect::new(socket_path(display), filesystem_path.clone())?;
-    let abstract_address =
-        SocketAddr::from_abstract_name(socket_path(display).as_os_str().as_encoded_bytes())?;
+    let (abstract_endpoint, _) = UnixEndpoint::try_abstract_for_display(display)?
+        .expect("Xvfb started with an abstract listener");
     let opener: X11SocketOpener = Arc::new(move || UnixStream::connect(&filesystem_path));
 
     for (selector, width, other) in [
-        (
-            format!("unix/:{display}"),
-            1024,
-            UnixEndpoint::Abstract(abstract_address),
-        ),
+        (format!("unix/:{display}"), 1024, abstract_endpoint),
         (
             format!(":{display}"),
             800,
@@ -132,6 +128,14 @@ fn clipboard_reads_survive_abstract_listener_replacement() -> anyhow::Result<()>
         &format!(":{display}"),
         Some(Arc::new(|| panic!("expected the abstract relay"))),
     )?;
+    let original_endpoint = endpoint
+        .endpoint()
+        .expect("the numbered display has an endpoint");
+    let probe_opener: X11SocketOpener = Arc::new(|| panic!("expected the abstract relay"));
+    assert_eq!(
+        super::super::probe_automatic_x11_endpoint(display, Arc::clone(&probe_opener))?,
+        original_endpoint
+    );
     let clipboard = Inner::new(endpoint)?;
     clipboard.marker.verify(&window, screen)?;
     let original_path = socket_path(original);
@@ -149,6 +153,10 @@ fn clipboard_reads_survive_abstract_listener_replacement() -> anyhow::Result<()>
 
     smol::block_on(relay.cancel());
     let _replacement = relay_abstract_socket(&address, socket_path(replacement))?;
+    assert_ne!(
+        super::super::probe_automatic_x11_endpoint(display, probe_opener)?,
+        original_endpoint
+    );
     let (new_window, new_screen, _) = connect_window(
         &format!(":{display}"),
         Some(Arc::new(|| panic!("expected the replacement relay"))),

@@ -2,6 +2,11 @@ mod app_menu;
 mod keyboard;
 mod keystroke;
 mod platform_info;
+mod x11_endpoint;
+mod x11_transport;
+
+pub use self::x11_endpoint::X11Endpoint;
+pub use self::x11_transport::X11Transport;
 
 #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
 #[expect(missing_docs)]
@@ -85,17 +90,6 @@ use uuid::Uuid;
 pub use app_menu::*;
 pub use keyboard::*;
 pub use keystroke::*;
-
-/// The transport selected when attaching to a numbered X11 display.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum X11Transport {
-    /// A named filesystem socket, opened through the supplied socket opener.
-    Filesystem,
-    /// A Linux abstract Unix socket for the display number.
-    Abstract,
-    /// The numeric peer of the TCP connection.
-    Tcp(std::net::SocketAddr),
-}
 
 /// Whether the platform is presenting a window's frames.
 ///
@@ -660,6 +654,11 @@ pub trait Platform: 'static {
     /// Reports the transport selected for a numbered X11 display attachment.
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     fn x11_selected_transport(&self) -> anyhow::Result<X11Transport> {
+        self.x11_selected_endpoint().map(X11Endpoint::transport)
+    }
+    /// Reports the verified endpoint for a numbered X11 display attachment.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn x11_selected_endpoint(&self) -> anyhow::Result<X11Endpoint> {
         Err(anyhow::anyhow!(
             "this platform has no numbered X11 connection"
         ))
@@ -1539,6 +1538,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         Decorations::Server
     }
     fn set_app_id(&mut self, _app_id: &str) {}
+    /// Installs a liveness check for backends that present after native creation returns.
+    fn set_initial_presentation_guard(&self, _guard: Rc<dyn Fn() -> bool>) {}
+    /// Waits for the initial native configure on backends that require one.
+    fn wait_for_initial_configure(&self) -> Task<anyhow::Result<()>> {
+        Task::ready(Ok(()))
+    }
     fn map_window(&mut self) -> anyhow::Result<()> {
         Ok(())
     }

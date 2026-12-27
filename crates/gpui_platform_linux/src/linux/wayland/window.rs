@@ -48,6 +48,8 @@ use gpui::{
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 
+use super::initial_configure::InitialConfigure;
+
 #[derive(Default)]
 pub(crate) struct Callbacks {
     request_frame: Option<Box<dyn FnMut(RequestFrameOptions)>>,
@@ -141,6 +143,7 @@ pub struct WaylandWindowState {
     redraw_requested: bool,
     presentation: PresentationState,
     pending_frame_callback: Option<wl_callback::WlCallback>,
+    initial_configure: InitialConfigure,
     in_progress_configure: Option<InProgressConfigure>,
     resize_throttle: bool,
     in_progress_window_controls: Option<WindowControls>,
@@ -648,6 +651,7 @@ impl WaylandWindowState {
             redraw_requested: false,
             presentation: PresentationState::Unpresented,
             pending_frame_callback: None,
+            initial_configure: InitialConfigure::default(),
             in_progress_window_controls: None,
             window_controls: WindowControls::default(),
             client_inset: None,
@@ -785,6 +789,7 @@ impl Drop for WaylandWindow {
         self.0.frame_loop.set(FrameLoop::Parked);
 
         let mut state = self.0.state.borrow_mut();
+        state.initial_configure.close();
         let surface_id = state.surface.id();
 
         if let Some(parent) = state.parent.as_ref() {
@@ -1197,7 +1202,14 @@ impl WaylandWindowStatePtr {
             let initial_configure = self.frame_loop.get() == FrameLoop::Unconfigured;
             update_window(state);
             if initial_configure {
-                self.frame(None, FrameRequestSource::NativeCallback);
+                let allowed = self
+                    .state
+                    .borrow_mut()
+                    .initial_configure
+                    .allow_first_frame();
+                if allowed {
+                    self.frame(None, FrameRequestSource::NativeCallback);
+                }
             } else {
                 self.request_redraw();
             }
@@ -1754,6 +1766,16 @@ impl rwh::HasDisplayHandle for WaylandWindow {
 }
 
 impl PlatformWindow for WaylandWindow {
+    fn set_initial_presentation_guard(&self, guard: Rc<dyn Fn() -> bool>) {
+        self.borrow_mut().initial_configure.guard = Some(guard);
+    }
+
+    fn wait_for_initial_configure(&self) -> gpui::Task<anyhow::Result<()>> {
+        let mut state = self.borrow_mut();
+        let executor = state.globals.executor.clone();
+        state.initial_configure.wait(&executor)
+    }
+
     fn bounds(&self) -> Bounds<Pixels> {
         self.borrow().bounds
     }

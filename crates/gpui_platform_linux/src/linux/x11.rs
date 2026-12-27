@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod abstract_endpoint;
 mod automatic_transport;
 mod client;
 mod clipboard;
@@ -6,13 +8,15 @@ mod clipboard_marker;
 mod clipboard_requestor;
 mod display;
 mod event;
+#[cfg(target_os = "linux")]
+mod socket_diag;
 mod tcp_transport;
 mod unix_endpoint;
 mod window;
 mod xauthority;
 mod xim_handler;
 
-pub use self::automatic_transport::probe_automatic_x11_transport;
+pub use self::automatic_transport::{probe_automatic_x11_endpoint, probe_automatic_x11_transport};
 pub use self::tcp_transport::probe_named_x11_peer;
 #[cfg(target_os = "linux")]
 pub use self::unix_endpoint::x11_abstract_socket_available;

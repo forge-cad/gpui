@@ -1491,6 +1491,12 @@ impl App {
         self.platform.x11_selected_transport()
     }
 
+    /// Reports the endpoint selected by [`App::request_windowing_with_x11_socket_opener`].
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn x11_selected_endpoint(&self) -> anyhow::Result<crate::X11Endpoint> {
+        self.platform.x11_selected_endpoint()
+    }
+
     /// Switches to Wayland using an already connected stream.
     /// The environment describes the session for applications launched by GPUI.
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -1843,7 +1849,7 @@ impl App {
     ) -> Task<anyhow::Result<WindowHandle<V>>> {
         self.queue_window_creation(move |cx| {
             anyhow::ensure!(can_open(), "window creation was canceled");
-            cx.open_window_sync_with_map_guard(options, &can_open, build_root_view)
+            cx.open_window_sync_with_map_guard(options, Some(Rc::new(can_open)), build_root_view)
         })
     }
 
@@ -1869,13 +1875,13 @@ impl App {
         options: crate::WindowOptions,
         build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
     ) -> anyhow::Result<WindowHandle<V>> {
-        self.open_window_sync_with_map_guard(options, &|| true, build_root_view)
+        self.open_window_sync_with_map_guard(options, None, build_root_view)
     }
 
     fn open_window_sync_with_map_guard<V: 'static + Render>(
         &mut self,
         options: crate::WindowOptions,
-        can_map: &dyn Fn() -> bool,
+        can_map: Option<Rc<dyn Fn() -> bool>>,
         build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
     ) -> anyhow::Result<WindowHandle<V>> {
         self.update(|cx| {

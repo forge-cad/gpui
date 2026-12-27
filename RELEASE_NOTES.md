@@ -47,6 +47,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui_platform_linux: Allow apps to attach to numbered X11 displays with an opener for inspected filesystem sockets. Window and clipboard connections use the same endpoint.
 - gpui_platform_linux: Report the selected transport for numbered X11 attachments and let apps probe the current transport for automatic selectors.
 - gpui_platform_linux: Add `probe_named_x11_peer` to check the TCP peer a named display selects before starting X11 setup.
+- gpui: Add `Window::wait_for_initial_configure` so apps can wait for the first Wayland configure.
+- gpui_platform_linux: Report and verify the listener identity for numbered abstract X11 attachments and endpoint probes.
 
 ### Changed
 

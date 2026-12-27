@@ -1929,7 +1929,7 @@ impl Window {
     pub(crate) fn new(
         handle: AnyWindowHandle,
         options: WindowOptions,
-        can_map: &dyn Fn() -> bool,
+        can_map: Option<Rc<dyn Fn() -> bool>>,
         cx: &mut App,
     ) -> Result<Self> {
         let WindowOptions {
@@ -2722,7 +2722,10 @@ impl Window {
             platform_window.set_app_id(&app_id);
         }
 
-        anyhow::ensure!(can_map(), "window mapping was canceled");
+        if let Some(can_map) = can_map {
+            anyhow::ensure!(can_map(), "window mapping was canceled");
+            platform_window.set_initial_presentation_guard(can_map);
+        }
         platform_window.map_window().unwrap();
 
         Ok(Window {
@@ -2946,6 +2949,13 @@ impl Window {
             "gpu": platform_window.gpu_specs(),
             "platform": platform_window.debug_state(),
         })
+    }
+
+    /// Waits for the first native configure if this window's backend requires one.
+    /// This task can be awaited outside the window update. It fails if the window closes
+    /// before configuring or its initial presentation guard rejects the configure.
+    pub fn wait_for_initial_configure(&self) -> Task<anyhow::Result<()>> {
+        self.platform_window.wait_for_initial_configure()
     }
 
     /// Whether the platform is presenting this window's frames (see

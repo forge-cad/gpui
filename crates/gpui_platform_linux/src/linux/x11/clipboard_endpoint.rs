@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context as _, bail, ensure};
-use gpui::{X11SocketOpener, X11Transport};
+use gpui::{X11Endpoint, X11SocketOpener};
 use x11rb::{
     connection::Connection as _, reexports::x11rb_protocol::parse_display::parse_display,
     xcb_ffi::XCBConnection,
@@ -38,11 +38,11 @@ pub(super) enum ClipboardEndpoint {
 }
 
 impl ClipboardEndpoint {
-    pub(super) fn transport(&self) -> Option<X11Transport> {
+    pub(super) fn endpoint(&self) -> Option<X11Endpoint> {
         match self {
             Self::DisplayName(_) => None,
-            Self::Unix { endpoint, .. } => Some(endpoint.transport()),
-            Self::Tcp { address, .. } => Some(X11Transport::Tcp(*address)),
+            Self::Unix { endpoint, .. } => Some(endpoint.identity()),
+            Self::Tcp { address, .. } => Some(X11Endpoint::Tcp(*address)),
         }
     }
 

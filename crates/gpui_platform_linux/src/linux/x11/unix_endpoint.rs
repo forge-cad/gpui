@@ -1,21 +1,22 @@
 use std::{io, os::unix::net::UnixStream, sync::Arc};
-#[cfg(target_os = "linux")]
-use std::{os::linux::net::SocketAddrExt as _, os::unix::net::SocketAddr as UnixAddr};
 
-use gpui::{X11SocketOpener, X11Transport};
+use gpui::{X11Endpoint, X11SocketOpener};
+
+#[cfg(target_os = "linux")]
+use super::abstract_endpoint::{AbstractEndpoint, abstract_address, open_abstract};
 
 pub(super) enum UnixEndpoint {
     Filesystem(X11SocketOpener),
     #[cfg(target_os = "linux")]
-    Abstract(UnixAddr),
+    Abstract(AbstractEndpoint),
 }
 
 impl UnixEndpoint {
-    pub(super) fn transport(&self) -> X11Transport {
+    pub(super) fn identity(&self) -> X11Endpoint {
         match self {
-            Self::Filesystem(_) => X11Transport::Filesystem,
+            Self::Filesystem(_) => X11Endpoint::Filesystem,
             #[cfg(target_os = "linux")]
-            Self::Abstract(_) => X11Transport::Abstract,
+            Self::Abstract(endpoint) => X11Endpoint::Abstract(endpoint.cookie),
         }
     }
 
@@ -23,7 +24,7 @@ impl UnixEndpoint {
         match self {
             Self::Filesystem(open) => open(),
             #[cfg(target_os = "linux")]
-            Self::Abstract(address) => UnixStream::connect_addr(address),
+            Self::Abstract(endpoint) => endpoint.open(),
         }
     }
 
@@ -43,19 +44,16 @@ impl UnixEndpoint {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn abstract_for_display(display: u16) -> io::Result<Self> {
-        Ok(Self::Abstract(UnixAddr::from_abstract_name(format!(
-            "/tmp/.X11-unix/X{display}"
-        ))?))
+    pub(super) fn try_abstract_for_display(display: u16) -> io::Result<Option<(Self, UnixStream)>> {
+        Ok(AbstractEndpoint::try_connect(display)?
+            .map(|(endpoint, stream)| (Self::Abstract(endpoint), stream)))
     }
 
     pub(super) fn matches(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Filesystem(left), Self::Filesystem(right)) => Arc::ptr_eq(left, right),
             #[cfg(target_os = "linux")]
-            (Self::Abstract(left), Self::Abstract(right)) => {
-                left.as_abstract_name() == right.as_abstract_name()
-            }
+            (Self::Abstract(left), Self::Abstract(right)) => left.cookie == right.cookie,
             #[cfg(target_os = "linux")]
             _ => false,
         }
@@ -66,7 +64,5 @@ impl UnixEndpoint {
 /// This only opens a Unix stream. It does not perform X11 setup or authentication.
 #[cfg(target_os = "linux")]
 pub fn x11_abstract_socket_available(display: u16) -> io::Result<bool> {
-    Ok(UnixEndpoint::abstract_for_display(display)?
-        .try_open()?
-        .is_some())
+    Ok(open_abstract(&abstract_address(display)?)?.is_some())
 }
