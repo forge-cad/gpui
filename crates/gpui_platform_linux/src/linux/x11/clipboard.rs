@@ -54,6 +54,7 @@ use super::{
     clipboard_endpoint::ClipboardEndpoint,
     clipboard_marker::ClipboardMarker,
     clipboard_requestor::{ClipboardRequestor, create_selection_window},
+    xauthority::LocalAuthority,
 };
 
 #[cfg(all(test, target_os = "linux"))]
@@ -190,8 +191,8 @@ enum ReadSelNotifyResult {
 }
 
 impl Inner {
-    fn new(endpoint: ClipboardEndpoint) -> Result<Self> {
-        let (owner, screen) = endpoint.connect().map_err(into_unknown)?;
+    fn new(endpoint: ClipboardEndpoint, authority: &LocalAuthority) -> Result<Self> {
+        let (owner, screen) = endpoint.connect(authority).map_err(into_unknown)?;
         let root = owner
             .setup()
             .roots
@@ -210,7 +211,7 @@ impl Inner {
             atoms.GPUI_CLIPBOARD_ENDPOINT,
         )
         .map_err(into_unknown)?;
-        let (reader, reader_screen) = endpoint.connect().map_err(into_unknown)?;
+        let (reader, reader_screen) = endpoint.connect(authority).map_err(into_unknown)?;
         marker
             .verify(&reader, reader_screen)
             .map_err(into_unknown)?;
@@ -953,6 +954,7 @@ impl Clipboard {
     /// Returns the process's clipboard for the selected endpoint.
     pub(super) fn new(
         endpoint: ClipboardEndpoint,
+        authority: &LocalAuthority,
         window: &XCBConnection,
         screen: usize,
     ) -> Result<Self> {
@@ -979,7 +981,7 @@ impl Clipboard {
             });
         }
         // At this point we know that the clipboard does not exist.
-        let ctx = Arc::new(Inner::new(endpoint)?);
+        let ctx = Arc::new(Inner::new(endpoint, authority)?);
         ctx.marker.verify(window, screen).map_err(into_unknown)?;
         let join_handle = std::thread::Builder::new()
             .name("Clipboard".to_owned())

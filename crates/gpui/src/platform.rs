@@ -234,6 +234,10 @@ pub struct GraphicalEnvironment {
     pub wayland_display: Option<OsString>,
     /// `DISPLAY`: the X11 display name.
     pub x11_display: Option<OsString>,
+    /// Explicit `XAUTHORITY` for child processes and local X11 connections made with an application
+    /// socket opener. An empty path disables lookup for those connections and is passed to children
+    /// as an empty value. `None` uses the process's authority selection.
+    pub x11_authority_file: Option<std::path::PathBuf>,
     /// `XDG_RUNTIME_DIR`: the directory containing Wayland sockets.
     pub xdg_runtime_dir: Option<OsString>,
     /// `XDG_CURRENT_DESKTOP`: the session's desktop environment, such as `ubuntu:GNOME`.
@@ -329,6 +333,7 @@ impl GraphicalEnvironment {
         Self {
             wayland_display: std::env::var_os("WAYLAND_DISPLAY"),
             x11_display: std::env::var_os("DISPLAY"),
+            x11_authority_file: None,
             xdg_runtime_dir: std::env::var_os("XDG_RUNTIME_DIR"),
             current_desktop: std::env::var_os("XDG_CURRENT_DESKTOP"),
             activation_token: None,
@@ -337,7 +342,8 @@ impl GraphicalEnvironment {
 
     /// Sets this environment's display variables on `command`, and removes the ones it doesn't
     /// set, so the program connects to this graphical session rather than the one this process
-    /// started in. Leaves `XDG_ACTIVATION_TOKEN` alone.
+    /// started in. Sets `XAUTHORITY` only when `x11_authority_file` is explicit, and leaves
+    /// `XDG_ACTIVATION_TOKEN` alone.
     pub fn apply_to(&self, command: &mut std::process::Command) {
         for (name, value) in [
             ("WAYLAND_DISPLAY", &self.wayland_display),
@@ -348,6 +354,9 @@ impl GraphicalEnvironment {
                 Some(value) => command.env(name, value),
                 None => command.env_remove(name),
             };
+        }
+        if let Some(path) = &self.x11_authority_file {
+            command.env("XAUTHORITY", path);
         }
     }
 

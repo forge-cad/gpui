@@ -1,7 +1,9 @@
 use std::{
     env,
     ffi::{CStr, OsStr, c_char, c_int, c_ushort},
+    io,
     os::unix::ffi::OsStrExt as _,
+    path::Path,
     slice,
     sync::{
         LazyLock,
@@ -12,7 +14,16 @@ use std::{
 
 use libloading::Library;
 
+mod authority_file;
+mod local_authority;
+
+use self::authority_file::AuthorityFile;
+#[cfg(test)]
+pub(in crate::linux) use self::authority_file::on_authority_open;
+pub(super) use self::local_authority::LocalAuthority;
+
 const FAMILY_LOCAL: c_ushort = 256;
+const FAMILY_WILD: c_ushort = 65535;
 const MIT_COOKIE: &CStr = c"MIT-MAGIC-COOKIE-1";
 const XDM_AUTH: &CStr = c"XDM-AUTHORIZATION-1";
 
@@ -23,26 +34,35 @@ static XDMCP: LazyLock<Option<Library>> = LazyLock::new(|| {
     unsafe { Library::new("libXdmcp.so.6").ok() }
 });
 
-pub(super) fn local_authority(display: u32) -> Option<(&'static CStr, Vec<u8>)> {
-    let wrap = XDMCP.as_ref().and_then(|library| {
+type AuthorityRecord = (&'static CStr, Vec<u8>);
+
+fn xdmcp_wrap() -> Option<XdmcpWrap> {
+    XDMCP.as_ref().and_then(|library| {
         // SAFETY: The symbol has the Xdmcp.h signature and the library stays loaded.
         unsafe { library.get::<XdmcpWrap>(b"XdmcpWrap") }
             .ok()
             .map(|symbol| *symbol)
-    });
+    })
+}
+
+fn lookup_local_record(display: u16, path: Option<&Path>) -> io::Result<Option<AuthorityRecord>> {
     let protocols = [XDM_AUTH, MIT_COOKIE];
-    let protocols = &protocols[usize::from(wrap.is_none())..];
+    let protocols = &protocols[usize::from(xdmcp_wrap().is_none())..];
     let display = display.to_string();
-    let lookup = |host: &OsStr| {
-        let (protocol, data) = lookup_authority(host, &display, protocols)?;
-        if protocol == XDM_AUTH {
-            let credential = wrap_xdm_authority(wrap?, &data)?;
-            return Some((protocol, credential.to_vec()));
-        }
-        Some((protocol, data))
+    let lookup = |host: &OsStr| -> io::Result<_> {
+        let record = match path {
+            Some(path) => {
+                lookup_file_authority(path, host.as_bytes(), display.as_bytes(), protocols)?
+            }
+            None => lookup_authority(host, &display, protocols),
+        };
+        Ok(record.filter(|(protocol, data)| *protocol != XDM_AUTH || data.len() == 16))
     };
-    lookup(&gethostname::gethostname())
-        .or_else(|| env::var_os("XAUTHLOCALHOSTNAME").and_then(|host| lookup(&host)))
+    let credentials = lookup(&gethostname::gethostname())?;
+    match env::var_os("XAUTHLOCALHOSTNAME") {
+        Some(host) if credentials.is_none() => lookup(&host),
+        _ => Ok(credentials),
+    }
 }
 
 fn lookup_authority(
@@ -71,25 +91,44 @@ fn lookup_authority(
     };
     // SAFETY: Xau returns either NULL or an owned, initialized Xauth record.
     let record = unsafe { entry.as_ref() }?;
-    let result = if record.name_length == 0 || record.data_length == 0 {
-        None
-    } else {
-        // SAFETY: Xau owns these nonempty buffers until XauDisposeAuth.
-        let (name, data) = unsafe {
-            (
-                slice::from_raw_parts(record.name.cast::<u8>(), usize::from(record.name_length)),
-                slice::from_raw_parts(record.data.cast::<u8>(), usize::from(record.data_length)),
-            )
-        };
-        protocols
-            .iter()
-            .copied()
-            .find(|protocol| protocol.to_bytes() == name)
-            .map(|protocol| (protocol, data.to_vec()))
-    };
+    let result = credentials(record, protocols).map(|(rank, data)| (protocols[rank], data));
     // SAFETY: All reads have finished and the returned data owns its copy.
     unsafe { XauDisposeAuth(entry) };
     result
+}
+
+fn lookup_file_authority(
+    path: &Path,
+    host: &[u8],
+    display: &[u8],
+    protocols: &[&'static CStr],
+) -> io::Result<Option<(&'static CStr, Vec<u8>)>> {
+    let file = AuthorityFile::open(path)?;
+    let mut best: Option<(usize, Vec<u8>)> = None;
+    loop {
+        // SAFETY: The stream stays open throughout the lookup. Each record is owned by the caller.
+        let entry = unsafe { XauReadAuth(file.0.as_ptr()) };
+        // SAFETY: Xau returns NULL or an initialized record.
+        let Some(record) = (unsafe { entry.as_ref() }) else {
+            break;
+        };
+        if matches_local(record, host, display)
+            && let Some((rank, data)) = credentials(record, protocols)
+            && best.as_ref().is_none_or(|(previous, _)| rank < *previous)
+        {
+            best = Some((rank, data));
+        }
+        // SAFETY: All uses of the Xau record are complete and any credentials have been copied.
+        unsafe { XauDisposeAuth(entry) };
+        if best.as_ref().is_some_and(|(rank, _)| *rank == 0) {
+            break;
+        }
+    }
+    // SAFETY: The file stream remains open for the call.
+    if unsafe { libc::ferror(file.0.as_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(best.map(|(rank, data)| (protocols[rank], data)))
 }
 
 fn wrap_xdm_authority(wrap: XdmcpWrap, record: &[u8]) -> Option<[u8; 24]> {
@@ -130,8 +169,42 @@ struct Xauth {
     data: *mut c_char,
 }
 
+fn matches_local(record: &Xauth, host: &[u8], display: &[u8]) -> bool {
+    // SAFETY: The nonempty buffers are owned by Xau and valid for the reported lengths.
+    let host_matches = record.family == FAMILY_WILD
+        || (record.family == FAMILY_LOCAL
+            && usize::from(record.address_length) == host.len()
+            && (host.is_empty()
+                || unsafe { slice::from_raw_parts(record.address.cast::<u8>(), host.len()) }
+                    == host));
+    // SAFETY: A nonzero number length corresponds to an initialized display field.
+    let display_matches = record.number_length == 0
+        || (usize::from(record.number_length) == display.len()
+            && unsafe { slice::from_raw_parts(record.number.cast::<u8>(), display.len()) }
+                == display);
+    host_matches && display_matches
+}
+
+fn credentials(record: &Xauth, protocols: &[&CStr]) -> Option<(usize, Vec<u8>)> {
+    if record.name_length == 0 || record.data_length == 0 {
+        return None;
+    }
+    // SAFETY: Xau owns both nonempty buffers until the caller disposes of the record.
+    let (name, data) = unsafe {
+        (
+            slice::from_raw_parts(record.name.cast::<u8>(), usize::from(record.name_length)),
+            slice::from_raw_parts(record.data.cast::<u8>(), usize::from(record.data_length)),
+        )
+    };
+    let rank = protocols
+        .iter()
+        .position(|protocol| protocol.to_bytes() == name)?;
+    Some((rank, data.to_vec()))
+}
+
 #[link(name = "Xau")]
 unsafe extern "C" {
+    fn XauReadAuth(file: *mut libc::FILE) -> *mut Xauth;
     fn XauGetBestAuthByAddr(
         family: c_ushort,
         address_length: c_ushort,
@@ -143,4 +216,45 @@ unsafe extern "C" {
         type_lengths: *const c_int,
     ) -> *mut Xauth;
     fn XauDisposeAuth(record: *mut Xauth);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        io::{self, Write as _},
+        path::Path,
+    };
+
+    use super::{FAMILY_LOCAL, LocalAuthority, MIT_COOKIE, lookup_file_authority};
+
+    #[test]
+    fn explicit_authority_matches_the_requested_host_and_display() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let authority = directory.path().join("Xauthority");
+        let mut file = fs::File::create(&authority)?;
+        for (host, display, cookie) in [
+            (b"other".as_slice(), b"42".as_slice(), &[1; 16]),
+            (b"desktop".as_slice(), b"99".as_slice(), &[2; 16]),
+            (b"desktop".as_slice(), b"42".as_slice(), &[3; 16]),
+        ] {
+            file.write_all(&FAMILY_LOCAL.to_be_bytes())?;
+            for field in [host, display, MIT_COOKIE.to_bytes(), cookie] {
+                file.write_all(&u16::try_from(field.len()).unwrap().to_be_bytes())?;
+                file.write_all(field)?;
+            }
+        }
+        drop(file);
+        assert_eq!(
+            lookup_file_authority(&authority, b"desktop", b"42", &[MIT_COOKIE])?,
+            Some((MIT_COOKIE, vec![3; 16])),
+        );
+        assert!(lookup_file_authority(&authority, b"desktop", b"13", &[MIT_COOKIE])?.is_none());
+        assert!(
+            LocalAuthority::resolve(42, Some(Path::new("")))?
+                .for_connection(42)
+                .is_none()
+        );
+        Ok(())
+    }
 }

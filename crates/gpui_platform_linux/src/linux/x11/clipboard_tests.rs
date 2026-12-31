@@ -28,14 +28,84 @@ use super::{
     Clipboard, ClipboardData, ClipboardKind, Inner, WaitConfig, wait_for_clipboard_handovers,
 };
 use crate::linux::x11::{
-    clipboard_endpoint::{ClipboardEndpoint, connect_window},
-    unix_endpoint::UnixEndpoint,
-    xvfb::Xvfb,
+    clipboard_endpoint::ClipboardEndpoint, prepared_x11_connection::connect_window,
+    unix_endpoint::UnixEndpoint, xauthority::LocalAuthority, xvfb::Xvfb,
 };
 
 use self::{abstract_relay::relay_abstract_socket, socket_redirect::SocketRedirect};
 
 static CLIPBOARD_TEST: Mutex<()> = parking_lot::const_mutex(());
+
+#[test]
+#[ignore = "requires Xvfb"]
+fn local_window_and_clipboard_use_the_selected_authority() -> anyhow::Result<()> {
+    check_local_window_and_clipboard_authority(|display| format!("unix/:{display}"))
+}
+
+#[test]
+#[ignore = "requires Xvfb and Linux Unix socket diagnostics"]
+fn abstract_window_and_clipboard_use_the_selected_authority() -> anyhow::Result<()> {
+    check_local_window_and_clipboard_authority(|display| format!(":{display}"))
+}
+
+fn check_local_window_and_clipboard_authority(
+    selector: impl FnOnce(u16) -> String,
+) -> anyhow::Result<()> {
+    let _test = CLIPBOARD_TEST.lock();
+    let scratch = tempfile::tempdir()?;
+    let authority = scratch.path().join("launcher-authority");
+    let server_authority = scratch.path().join("server-authority");
+    let saved_authority = scratch.path().join("saved-authority");
+    let wrong = scratch.path().join("wrong-authority");
+    let mut entry = u16::MAX.to_be_bytes().to_vec(); // FamilyWild
+    for field in [&b""[..], &b""[..], b"MIT-MAGIC-COOKIE-1", &[0x61; 16]] {
+        entry.extend(u16::try_from(field.len())?.to_be_bytes());
+        entry.extend(field);
+    }
+    fs::write(&authority, &entry)?;
+    fs::write(&server_authority, &entry)?;
+    *entry.last_mut().expect("cookie") = 0x62;
+    fs::write(&wrong, entry)?;
+    let (_server, display) = Xvfb::start_with_args(
+        "800x600x24",
+        &[
+            "-auth",
+            server_authority.to_str().unwrap(),
+            "-nolisten",
+            "tcp",
+        ],
+    )?;
+    let socket = socket_path(display);
+    let opener: X11SocketOpener = Arc::new(move || UnixStream::connect(&socket));
+
+    let selector = selector(display);
+    assert!(connect_window(&selector, Some(Arc::clone(&opener)), Some(&wrong)).is_err());
+    let window = connect_window(&selector, Some(Arc::clone(&opener)), Some(&authority))?;
+    let reader = connect_window(&selector, Some(opener), Some(&authority))?;
+    fs::rename(&authority, &saved_authority)?;
+    let clipboard = Inner::new(reader.clipboard_endpoint, &reader.authority)?;
+    let owner = Clipboard::new(
+        window.clipboard_endpoint,
+        &window.authority,
+        &window.connection,
+        window.screen,
+    )?;
+    owner.set_text(
+        "launcher authority".into(),
+        ClipboardKind::Clipboard,
+        WaitConfig::None,
+    )?;
+    owner.inner.server.conn.sync()?;
+    assert_eq!(
+        clipboard
+            .read(&[clipboard.atoms.UTF8_STRING], ClipboardKind::Clipboard)?
+            .bytes,
+        b"launcher authority"
+    );
+    drop(owner);
+    wait_for_clipboard_handovers();
+    Ok(())
+}
 
 #[test]
 #[ignore = "requires Xvfb with Linux abstract sockets"]
@@ -57,15 +127,20 @@ fn windows_and_clipboard_use_the_same_transport() -> anyhow::Result<()> {
             UnixEndpoint::Filesystem(Arc::clone(&opener)),
         ),
     ] {
-        let (window, screen, clipboard) = connect_window(&selector, Some(Arc::clone(&opener)))?;
+        let prepared = connect_window(&selector, Some(Arc::clone(&opener)), None)?;
+        let (window, screen) = (prepared.connection, prepared.screen);
         assert_eq!(window.setup().roots[screen].width_in_pixels, width);
 
-        let clipboard = Inner::new(clipboard)?;
-        let other = Inner::new(ClipboardEndpoint::Unix {
-            endpoint: other,
-            display,
-            screen,
-        })?;
+        let clipboard = Inner::new(prepared.clipboard_endpoint, &prepared.authority)?;
+        let other = Inner::new(
+            ClipboardEndpoint::Unix {
+                endpoint: other,
+                display,
+                screen,
+                authority_path: None,
+            },
+            &LocalAuthority::Process,
+        )?;
         let selection = ClipboardKind::Clipboard;
         clipboard.write(
             vec![ClipboardData {
@@ -94,8 +169,10 @@ fn windows_and_clipboard_use_the_same_transport() -> anyhow::Result<()> {
         );
 
         // A different owner on the chosen server makes the read use the reader connection.
+        let prepared = connect_window(&selector, Some(Arc::clone(&opener)), None)?;
         let owner = Clipboard::new(
-            connect_window(&selector, Some(Arc::clone(&opener)))?.2,
+            prepared.clipboard_endpoint,
+            &prepared.authority,
             &window,
             screen,
         )?;
@@ -123,11 +200,14 @@ fn clipboard_reads_survive_abstract_listener_replacement() -> anyhow::Result<()>
     let address =
         SocketAddr::from_abstract_name(socket_path(display).as_os_str().as_encoded_bytes())?;
     let relay = relay_abstract_socket(&address, socket_path(original))?;
-    let (window, screen, endpoint) = connect_window(
+    let prepared = connect_window(
         &format!(":{display}"),
         Some(Arc::new(|| panic!("expected the abstract relay"))),
+        None,
     )?;
-    let original_endpoint = endpoint
+    let (window, screen) = (prepared.connection, prepared.screen);
+    let original_endpoint = prepared
+        .clipboard_endpoint
         .endpoint()
         .expect("the numbered display has an endpoint");
     let probe_opener: X11SocketOpener = Arc::new(|| panic!("expected the abstract relay"));
@@ -135,7 +215,7 @@ fn clipboard_reads_survive_abstract_listener_replacement() -> anyhow::Result<()>
         super::super::probe_automatic_x11_endpoint(display, Arc::clone(&probe_opener))?,
         original_endpoint
     );
-    let clipboard = Inner::new(endpoint)?;
+    let clipboard = Inner::new(prepared.clipboard_endpoint, &prepared.authority)?;
     clipboard.marker.verify(&window, screen)?;
     let original_path = socket_path(original);
     let owner = Clipboard::new(
@@ -145,7 +225,9 @@ fn clipboard_reads_survive_abstract_listener_replacement() -> anyhow::Result<()>
             })),
             display: original,
             screen,
+            authority_path: None,
         },
+        &LocalAuthority::Process,
         &window,
         screen,
     )?;
@@ -156,12 +238,21 @@ fn clipboard_reads_survive_abstract_listener_replacement() -> anyhow::Result<()>
         super::super::probe_automatic_x11_endpoint(display, probe_opener)?,
         original_endpoint
     );
-    let (new_window, new_screen, _) = connect_window(
+    let replacement = connect_window(
         &format!(":{display}"),
         Some(Arc::new(|| panic!("expected the replacement relay"))),
+        None,
     )?;
-    assert_eq!(new_window.setup().roots[new_screen].width_in_pixels, 1024);
-    assert!(clipboard.marker.verify(&new_window, new_screen).is_err());
+    assert_eq!(
+        replacement.connection.setup().roots[replacement.screen].width_in_pixels,
+        1024
+    );
+    assert!(
+        clipboard
+            .marker
+            .verify(&replacement.connection, replacement.screen)
+            .is_err()
+    );
 
     for text in ["first original selection", "second original selection"] {
         owner.set_text(text.into(), ClipboardKind::Clipboard, WaitConfig::None)?;
@@ -191,11 +282,18 @@ fn tcp_clipboard_uses_xdm_authorization() -> anyhow::Result<()> {
 
         let selector = format!("inet/127.0.0.1:{display}");
         let opener: X11SocketOpener = Arc::new(|| panic!("expected a TCP connection"));
-        let (window, screen, endpoint) = connect_window(&selector, Some(Arc::clone(&opener)))?;
-        let clipboard = Inner::new(endpoint)?;
-        clipboard.marker.verify(&window, screen)?;
-        let (_, _, endpoint) = connect_window(&selector, Some(opener))?;
-        let owner = Clipboard::new(endpoint, &window, screen)?;
+        let directory = tempfile::tempdir()?;
+        let authority = directory.path().join("missing-authority");
+        let window = connect_window(&selector, Some(Arc::clone(&opener)), Some(&authority))?;
+        let clipboard = Inner::new(window.clipboard_endpoint, &window.authority)?;
+        clipboard.marker.verify(&window.connection, window.screen)?;
+        let prepared = connect_window(&selector, Some(opener), Some(&authority))?;
+        let owner = Clipboard::new(
+            prepared.clipboard_endpoint,
+            &prepared.authority,
+            &window.connection,
+            window.screen,
+        )?;
         owner.set_text(
             "authorized clipboard".into(),
             ClipboardKind::Clipboard,
