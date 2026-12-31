@@ -96,12 +96,16 @@ fn open_with_system_uses_x11_authority() {
                 "empty" => (Some(PathBuf::new()), None, inherited_hostname.as_str()),
                 "clear-hostname" => (Some(directory.join("override")), Some(""), "unset"),
                 "inherited" => (None, None, inherited_hostname.as_str()),
-                "hostname-only" => (None, Some(override_hostname), override_hostname),
+                "hostname-only" | "hostname-only-home" => {
+                    (None, Some(override_hostname), override_hostname)
+                }
                 case => panic!("unexpected authority case {case}"),
             };
-            let expected = authority
-                .as_deref()
-                .map_or_else(|| directory.join("inherited"), Path::to_owned);
+            let expected_authority = match authority.as_deref() {
+                Some(path) => path.display().to_string(),
+                None if case == "hostname-only-home" => "unset".into(),
+                None => directory.join("inherited").display().to_string(),
+            };
             let display = env::var(DISPLAY).unwrap();
             let selector = format!("unix/:{display}");
             let environment = GraphicalEnvironment {
@@ -119,7 +123,10 @@ fn open_with_system_uses_x11_authority() {
                     )
                 })
             };
-            if matches!(case.as_str(), "file-only" | "hostname-only") {
+            if matches!(
+                case.as_str(),
+                "file-only" | "hostname-only" | "hostname-only-home"
+            ) {
                 let mut without_matching_hostname = environment.clone();
                 without_matching_hostname.x11_authority_hostname = if case == "file-only" {
                     Some("".into())
@@ -131,7 +138,24 @@ fn open_with_system_uses_x11_authority() {
                     "XCB connection failed",
                 );
             }
+            let opened = (case == "hostname-only-home").then(|| {
+                let (report, opened) = mpsc::channel();
+                crate::linux::x11::on_authority_open(directory.join(".Xauthority"), move || {
+                    report.send(thread::current().id()).unwrap();
+                });
+                opened
+            });
             attach(environment).await.unwrap();
+            if let Some(opened) = opened {
+                let authority_thread = opened
+                    .try_recv()
+                    .expect("GPUI must open the inherited authority file");
+                assert_ne!(
+                    authority_thread,
+                    thread::current().id(),
+                    "the authority file was opened on the event-loop thread"
+                );
+            }
 
             let result = directory.join("launch-result");
             cx.update(|app| app.open_with_system(&result));
@@ -140,7 +164,7 @@ fn open_with_system_uses_x11_authority() {
                     Ok(output) => {
                         assert_eq!(
                             output,
-                            format!("{selector}\n{}\n{expected_hostname}\n", expected.display()),
+                            format!("{selector}\n{expected_authority}\n{expected_hostname}\n"),
                         );
                         return;
                     }
@@ -181,13 +205,21 @@ fn open_with_system_uses_x11_authority() {
         "clear-hostname",
         "inherited",
         "hostname-only",
+        "hostname-only-home",
     ] {
         let directory = tempfile::tempdir().unwrap();
         let authority = directory.path().join("override");
-        let inherited_authority = directory.path().join("inherited");
+        let use_home_authority = case == "hostname-only-home";
+        let inherited_authority = directory.path().join(if use_home_authority {
+            ".Xauthority"
+        } else {
+            "inherited"
+        });
         let client_authority = match case {
             "file-only" => Some((&authority, &inherited_hostname)),
-            "hostname-only" => Some((&inherited_authority, &override_hostname)),
+            "hostname-only" | "hostname-only-home" => {
+                Some((&inherited_authority, &override_hostname))
+            }
             _ => None,
         };
         let (_server, display) = if let Some((path, hostname)) = client_authority {
@@ -234,8 +266,14 @@ fn open_with_system_uses_x11_authority() {
                 .env(DISPLAY, display.to_string())
                 .env("PATH", path)
                 .env(OVERRIDE_HOSTNAME, &override_hostname)
-                .env("XAUTHLOCALHOSTNAME", &inherited_hostname)
-                .env("XAUTHORITY", inherited_authority);
+                .env("XAUTHLOCALHOSTNAME", &inherited_hostname);
+            if use_home_authority {
+                command
+                    .env_remove("XAUTHORITY")
+                    .env("HOME", directory.path());
+            } else {
+                command.env("XAUTHORITY", inherited_authority);
+            }
         });
     }
 }

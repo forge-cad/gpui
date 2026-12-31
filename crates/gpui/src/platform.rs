@@ -242,7 +242,8 @@ pub struct GraphicalEnvironment {
     /// [`App::request_windowing_with_x11_socket_opener`] and an override for child processes.
     /// Ordinary X11 attachments and TCP connections use libxcb's process settings.
     /// `None` inherits the process's setting, including when an authority file is selected.
-    /// An empty value disables the fallback and removes the variable from child processes.
+    /// An empty hostname disables the fallback. An explicit empty value removes the variable
+    /// from child processes.
     pub x11_authority_hostname: Option<OsString>,
     /// `XDG_RUNTIME_DIR`: the directory containing Wayland sockets.
     pub xdg_runtime_dir: Option<OsString>,

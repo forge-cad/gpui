@@ -10,7 +10,10 @@ use std::{
     net::TcpStream,
     os::{
         linux::net::SocketAddrExt as _,
-        unix::net::{SocketAddr, UnixStream},
+        unix::{
+            ffi::OsStrExt as _,
+            net::{SocketAddr, UnixStream},
+        },
     },
     path::PathBuf,
     sync::Arc,
@@ -63,6 +66,7 @@ fn local_window_connects_when_the_selected_authority_is_missing() -> anyhow::Res
 fn local_window_and_clipboard_use_the_selected_authority() -> anyhow::Result<()> {
     run_clipboard_authority_scenario(
         "local_window_and_clipboard_use_the_selected_authority",
+        None,
         |display| format!("unix/:{display}"),
     )
 }
@@ -72,12 +76,24 @@ fn local_window_and_clipboard_use_the_selected_authority() -> anyhow::Result<()>
 fn abstract_window_and_clipboard_use_the_selected_authority() -> anyhow::Result<()> {
     run_clipboard_authority_scenario(
         "abstract_window_and_clipboard_use_the_selected_authority",
+        None,
         |display| format!(":{display}"),
+    )
+}
+
+#[test]
+#[ignore = "requires Xvfb"]
+fn empty_inherited_authority_hostname_shares_clipboard() -> anyhow::Result<()> {
+    run_clipboard_authority_scenario(
+        "empty_inherited_authority_hostname_shares_clipboard",
+        Some(""),
+        |display| format!("unix/:{display}"),
     )
 }
 
 fn run_clipboard_authority_scenario(
     name: &str,
+    inherited_hostname: Option<&str>,
     selector: impl FnOnce(u16) -> String,
 ) -> anyhow::Result<()> {
     const CASE: &str = "GPUI_TEST_X11_CLIPBOARD_AUTHORITY_CASE";
@@ -86,9 +102,14 @@ fn run_clipboard_authority_scenario(
     }
 
     let test_name = format!("linux::x11::clipboard::tests::{name}");
-    let alias = format!(
-        "{}-gpui-clipboard",
-        gethostname::gethostname().to_string_lossy()
+    let alias = inherited_hostname.map_or_else(
+        || {
+            format!(
+                "{}-gpui-clipboard",
+                gethostname::gethostname().to_string_lossy()
+            )
+        },
+        str::to_owned,
     );
     let status = smol::block_on(
         Command::new(env::current_exe()?)
@@ -133,11 +154,17 @@ fn check_local_window_and_clipboard_authority(
     let alias = env::var("XAUTHLOCALHOSTNAME")?;
     let other_alias = format!("{alias}-other");
     let number = display.to_string();
+    let hostname = gethostname::gethostname();
+    let hostnames: &[&[u8]] = if alias.is_empty() {
+        &[hostname.as_bytes()]
+    } else {
+        &[alias.as_bytes(), other_alias.as_bytes()]
+    };
     let mut entries = Vec::new();
-    for hostname in [&alias, &other_alias] {
+    for &hostname in hostnames {
         entries.extend(256_u16.to_be_bytes()); // FamilyLocal
         for field in [
-            hostname.as_bytes(),
+            hostname,
             number.as_bytes(),
             b"MIT-MAGIC-COOKIE-1",
             &[0x61; 16],
@@ -171,15 +198,17 @@ fn check_local_window_and_clipboard_authority(
         )
         .is_err()
     );
-    assert!(
-        connect_window(
-            &selector,
-            Some(Arc::clone(&opener)),
-            Some(&authority),
-            cleared_hostname
-        )
-        .is_err()
-    );
+    if !alias.is_empty() {
+        assert!(
+            connect_window(
+                &selector,
+                Some(Arc::clone(&opener)),
+                Some(&authority),
+                cleared_hostname
+            )
+            .is_err()
+        );
+    }
     let attach = |hostname| {
         connect_window(
             &selector,

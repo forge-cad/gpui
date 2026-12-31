@@ -2,7 +2,7 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     io,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use super::{AuthorityRecord, XDM_AUTH, lookup_local_record, wrap_xdm_authority, xdmcp_wrap};
@@ -22,19 +22,25 @@ impl LocalAuthority {
             return Ok((Self::Explicit(None), None));
         }
 
-        let fallback_hostname = match hostname_override {
-            Some(hostname) if hostname.is_empty() => None,
-            Some(hostname) => Some(hostname.to_os_string()),
-            None => env::var_os("XAUTHLOCALHOSTNAME"),
-        };
-        let authority = if path.is_none() && hostname_override.is_none() {
-            Self::Process(fallback_hostname.clone())
-        } else {
-            Self::Explicit(lookup_local_record(
+        let fallback_hostname = hostname_override
+            .map(OsStr::to_os_string)
+            .or_else(|| env::var_os("XAUTHLOCALHOSTNAME"))
+            .filter(|hostname| !hostname.is_empty());
+        let authority = match path {
+            Some(path) => Self::Explicit(lookup_local_record(
                 display,
-                path,
+                Some(path),
                 fallback_hostname.as_deref(),
-            )?)
+            )?),
+            None if hostname_override.is_some() => {
+                // Inherited authority reads are best effort, as with libXau's default lookup.
+                let record = inherited_authority_path().and_then(|path| {
+                    lookup_local_record(display, Some(&path), fallback_hostname.as_deref())
+                        .unwrap_or_default()
+                });
+                Self::Explicit(record)
+            }
+            None => Self::Process(fallback_hostname.clone()),
         };
         Ok((authority, fallback_hostname))
     }
@@ -52,4 +58,18 @@ impl LocalAuthority {
         }
         Some((protocol, data))
     }
+}
+
+fn inherited_authority_path() -> Option<PathBuf> {
+    if let Some(path) = env::var_os("XAUTHORITY") {
+        return (!path.is_empty()).then(|| path.into());
+    }
+
+    let mut home = env::var_os("HOME")?;
+    home.push(if home == "/" {
+        ".Xauthority"
+    } else {
+        "/.Xauthority"
+    });
+    Some(home.into())
 }
