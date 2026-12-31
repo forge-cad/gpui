@@ -259,8 +259,9 @@ mod tests {
         let mut file = fs::File::create(&authority)?;
         let hostname = gethostname::gethostname();
         let alias = [hostname.as_bytes(), b"-gpui-test-\xff"].concat();
+        let unrelated = [hostname.as_bytes(), b"-gpui-test-unrelated"].concat();
         for (host, display, cookie) in [
-            (b"other".as_slice(), b"42".as_slice(), &[1; 16]),
+            (unrelated.as_slice(), b"42".as_slice(), &[1; 16]),
             (alias.as_slice(), b"99".as_slice(), &[2; 16]),
             (alias.as_slice(), b"42".as_slice(), &[3; 16]),
         ] {
