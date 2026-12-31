@@ -38,6 +38,21 @@ static CLIPBOARD_TEST: Mutex<()> = parking_lot::const_mutex(());
 
 #[test]
 #[ignore = "requires Xvfb"]
+fn local_window_connects_when_the_selected_authority_is_missing() -> anyhow::Result<()> {
+    let _test = CLIPBOARD_TEST.lock();
+    let scratch = tempfile::tempdir()?;
+    let missing = scratch.path().join("missing-authority");
+    let (_server, display) = Xvfb::start("800x600x24")?;
+    let socket = socket_path(display);
+    let opener: X11SocketOpener = Arc::new(move || UnixStream::connect(&socket));
+    let prepared = connect_window(&format!("unix/:{display}"), Some(opener), Some(&missing))?;
+    let screen = &prepared.connection.setup().roots[prepared.screen];
+    assert_eq!(screen.width_in_pixels, 800);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Xvfb"]
 fn local_window_and_clipboard_use_the_selected_authority() -> anyhow::Result<()> {
     check_local_window_and_clipboard_authority(|display| format!("unix/:{display}"))
 }
@@ -79,6 +94,11 @@ fn check_local_window_and_clipboard_authority(
     let opener: X11SocketOpener = Arc::new(move || UnixStream::connect(&socket));
 
     let selector = selector(display);
+    let missing = scratch.path().join("missing-authority");
+    let error = connect_window(&selector, Some(Arc::clone(&opener)), Some(&missing))
+        .err()
+        .expect("the X server requires an authority cookie");
+    assert!(format!("{error:#}").contains("XCB connection failed"));
     assert!(connect_window(&selector, Some(Arc::clone(&opener)), Some(&wrong)).is_err());
     let window = connect_window(&selector, Some(Arc::clone(&opener)), Some(&authority))?;
     let reader = connect_window(&selector, Some(opener), Some(&authority))?;

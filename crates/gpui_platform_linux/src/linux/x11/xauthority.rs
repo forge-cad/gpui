@@ -103,7 +103,11 @@ fn lookup_file_authority(
     display: &[u8],
     protocols: &[&'static CStr],
 ) -> io::Result<Option<(&'static CStr, Vec<u8>)>> {
-    let file = AuthorityFile::open(path)?;
+    let file = match AuthorityFile::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
     let mut best: Option<(usize, Vec<u8>)> = None;
     loop {
         // SAFETY: The stream stays open throughout the lookup. Each record is owned by the caller.
@@ -227,6 +231,21 @@ mod tests {
     };
 
     use super::{FAMILY_LOCAL, LocalAuthority, MIT_COOKIE, lookup_file_authority};
+
+    #[test]
+    fn missing_explicit_authority_selects_no_credentials() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let missing = directory.path().join("missing-authority");
+        assert!(matches!(
+            LocalAuthority::resolve(42, Some(&missing))?,
+            LocalAuthority::Explicit(None)
+        ));
+        assert!(matches!(
+            LocalAuthority::resolve(42, Some(directory.path())),
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput
+        ));
+        Ok(())
+    }
 
     #[test]
     fn explicit_authority_matches_the_requested_host_and_display() -> io::Result<()> {
