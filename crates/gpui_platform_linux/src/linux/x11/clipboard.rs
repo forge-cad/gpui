@@ -33,23 +33,32 @@ use std::{
 
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 use x11rb::{
-    COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, NONE,
+    NONE,
     connection::Connection,
     protocol::{
         Event,
         xproto::{
-            Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, Property,
-            PropertyNotifyEvent, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent,
-            SelectionRequestEvent, Time, WindowClass,
+            Atom, AtomEnum, ConnectionExt as _, EventMask, PropMode, Property, PropertyNotifyEvent,
+            SELECTION_NOTIFY_EVENT, SelectionNotifyEvent, SelectionRequestEvent, Time, Window,
         },
     },
-    rust_connection::RustConnection,
     wrapper::ConnectionExt as _,
+    xcb_ffi::XCBConnection,
 };
 
 use gpui::{ClipboardItem, Image, ImageFormat, hash};
 use gpui_util::collections::FxHashMap;
 use strum::IntoEnumIterator;
+
+use super::{
+    clipboard_endpoint::ClipboardEndpoint,
+    clipboard_marker::ClipboardMarker,
+    clipboard_requestor::{ClipboardRequestor, create_selection_window},
+};
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "clipboard_tests.rs"]
+mod tests;
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -60,6 +69,7 @@ x11rb::atom_manager! {
         CLIPBOARD,
         PRIMARY,
         SECONDARY,
+        GPUI_CLIPBOARD_ENDPOINT: b"_GPUI_CLIPBOARD_ENDPOINT",
 
         CLIPBOARD_MANAGER,
         SAVE_TARGETS,
@@ -120,16 +130,19 @@ struct GlobalClipboard {
 }
 
 struct XContext {
-    conn: RustConnection,
+    conn: XCBConnection,
     win_id: u32,
 }
 
 struct Inner {
-    /// The X display every clipboard connection uses.
-    display: String,
+    endpoint: ClipboardEndpoint,
     /// The context for the thread which serves clipboard read
     /// requests coming to us.
     server: XContext,
+    /// A distinct connection whose events are consumed by one clipboard read at a time.
+    reader: Mutex<XCBConnection>,
+    root: Window,
+    marker: ClipboardMarker,
     atoms: Atoms,
 
     clipboard: Selection,
@@ -143,44 +156,10 @@ struct Inner {
 }
 
 impl XContext {
-    fn new(display: &str) -> Result<Self> {
-        // create a new connection to an X11 server
-        let (conn, screen_num): (RustConnection, _) = RustConnection::connect(Some(display))
-            .map_err(|_| {
-                Error::unknown("X11 server connection timed out because it was unreachable")
-            })?;
-        let screen = conn
-            .setup()
-            .roots
-            .get(screen_num)
-            .ok_or(Error::unknown("no screen found"))?;
-        let win_id = conn.generate_id().map_err(into_unknown)?;
-
-        let event_mask =
-            // Just in case that some program reports SelectionNotify events
-            // with XCB_EVENT_MASK_PROPERTY_CHANGE mask.
-            EventMask::PROPERTY_CHANGE |
-            // To receive DestroyNotify event and stop the message loop.
-            EventMask::STRUCTURE_NOTIFY;
-        // create the window
-        conn.create_window(
-            // copy as much as possible from the parent, because no other specific input is needed
-            COPY_DEPTH_FROM_PARENT,
-            win_id,
-            screen.root,
-            0,
-            0,
-            1,
-            1,
-            0,
-            WindowClass::COPY_FROM_PARENT,
-            COPY_FROM_PARENT,
-            // don't subscribe to any special events because we are requesting everything we need ourselves
-            &CreateWindowAux::new().event_mask(event_mask),
-        )
-        .map_err(into_unknown)?;
-        conn.flush().map_err(into_unknown)?;
-
+    fn new(conn: XCBConnection, root: Window) -> Result<Self> {
+        // Property events are used by selection transfers. DestroyNotify stops the owner loop.
+        let event_mask = EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY;
+        let win_id = create_selection_window(&conn, root, event_mask).map_err(into_unknown)?;
         Ok(Self { conn, win_id })
     }
 }
@@ -211,16 +190,37 @@ enum ReadSelNotifyResult {
 }
 
 impl Inner {
-    fn new(display: &str) -> Result<Self> {
-        let server = XContext::new(display)?;
+    fn new(endpoint: ClipboardEndpoint) -> Result<Self> {
+        let (owner, screen) = endpoint.connect().map_err(into_unknown)?;
+        let root = owner
+            .setup()
+            .roots
+            .get(screen)
+            .ok_or(Error::unknown("no screen found"))?
+            .root;
+        let server = XContext::new(owner, root)?;
         let atoms = Atoms::new(&server.conn)
             .map_err(into_unknown)?
             .reply()
             .map_err(into_unknown)?;
+        let marker = ClipboardMarker::publish(
+            &server.conn,
+            server.win_id,
+            root,
+            atoms.GPUI_CLIPBOARD_ENDPOINT,
+        )
+        .map_err(into_unknown)?;
+        let (reader, reader_screen) = endpoint.connect().map_err(into_unknown)?;
+        marker
+            .verify(&reader, reader_screen)
+            .map_err(into_unknown)?;
 
         Ok(Self {
-            display: display.to_owned(),
+            endpoint,
             server,
+            reader: Mutex::new(reader),
+            root,
+            marker,
             atoms,
             clipboard: Selection::default(),
             primary: Selection::default(),
@@ -301,7 +301,7 @@ impl Inner {
             }
             return Err(Error::ContentNotAvailable);
         }
-        let reader = XContext::new(&self.display)?;
+        let reader = self.reader.lock();
 
         let highest_precedence_format =
             match self.read_single(&reader, selection, self.atoms.TARGETS) {
@@ -376,23 +376,18 @@ impl Inner {
 
     fn read_single(
         &self,
-        reader: &XContext,
+        connection: &XCBConnection,
         selection: ClipboardKind,
         target_format: Atom,
     ) -> Result<ClipboardData> {
-        // Delete the property so that we can detect (using property notify)
-        // when the selection owner receives our request.
-        reader
-            .conn
-            .delete_property(reader.win_id, self.atoms.ARBOARD_CLIPBOARD)
-            .map_err(into_unknown)?;
-
+        let reader = ClipboardRequestor::new(connection, self.root).map_err(into_unknown)?;
+        let selection_atom = self.atom_of(selection);
         // request to convert the clipboard selection to our data type(s)
         reader
             .conn
             .convert_selection(
                 reader.win_id,
-                self.atom_of(selection),
+                selection_atom,
                 target_format,
                 self.atoms.ARBOARD_CLIPBOARD,
                 Time::CURRENT_TIME,
@@ -418,11 +413,16 @@ impl Inner {
             };
             match event {
                 // The first response after requesting a selection.
-                Event::SelectionNotify(event) => {
+                Event::SelectionNotify(event)
+                    if event.requestor == reader.win_id
+                        && event.selection == selection_atom
+                        && event.target == target_format
+                        && (event.property == NONE
+                            || event.property == self.atoms.ARBOARD_CLIPBOARD) =>
+                {
                     log::trace!("Read SelectionNotify");
                     let result = self.handle_read_selection_notify(
-                        reader,
-                        target_format,
+                        &reader,
                         &mut using_incr,
                         &mut incr_data,
                         event,
@@ -441,9 +441,9 @@ impl Inner {
                 // If the previous SelectionNotify event specified that the data
                 // will be sent in INCR segments, each segment is transferred in
                 // a PropertyNotify event.
-                Event::PropertyNotify(event) => {
+                Event::PropertyNotify(event) if event.window == reader.win_id => {
                     let result = self.handle_read_property_notify(
-                        reader,
+                        &reader,
                         target_format,
                         using_incr,
                         &mut incr_data,
@@ -537,8 +537,7 @@ impl Inner {
 
     fn handle_read_selection_notify(
         &self,
-        reader: &XContext,
-        target_format: u32,
+        reader: &ClipboardRequestor<'_>,
         using_incr: &mut bool,
         incr_data: &mut Vec<u8>,
         event: SelectionNotifyEvent,
@@ -546,16 +545,8 @@ impl Inner {
         // The property being set to NONE means that the `convert_selection`
         // failed.
 
-        // According to: https://tronche.com/gui/x/icccm/sec-2.html#s-2.4
-        // the target must be set to the same as what we requested.
-        if event.property == NONE || event.target != target_format {
+        if event.property == NONE {
             return Err(Error::ContentNotAvailable);
-        }
-        if self.kind_of(event.selection).is_none() {
-            log::info!(
-                "Received a SelectionNotify for a selection other than CLIPBOARD, PRIMARY or SECONDARY. This is unexpected."
-            );
-            return Ok(ReadSelNotifyResult::EventNotRecognized);
         }
         if *using_incr {
             log::warn!("Received a SelectionNotify while already expecting INCR segments.");
@@ -622,7 +613,7 @@ impl Inner {
     /// Returns Ok(true) when the incr_data is ready
     fn handle_read_property_notify(
         &self,
-        reader: &XContext,
+        reader: &ClipboardRequestor<'_>,
         target_format: u32,
         using_incr: bool,
         incr_data: &mut Vec<u8>,
@@ -954,16 +945,42 @@ pub(crate) struct Clipboard {
 }
 
 impl Clipboard {
-    /// Returns the process's clipboard, connecting it to `display` if it doesn't exist yet.
-    pub(crate) fn new(display: &str) -> Result<Self> {
+    pub(super) fn tcp_verifier(&self) -> gpui::X11TcpVerifier {
+        let marker = self.inner.marker;
+        Arc::new(move |stream, screen, deadline| marker.verify_tcp(stream, screen, deadline))
+    }
+
+    /// Returns the process's clipboard for the selected endpoint.
+    pub(super) fn new(
+        endpoint: ClipboardEndpoint,
+        window: &XCBConnection,
+        screen: usize,
+    ) -> Result<Self> {
         let mut global_cb = CLIPBOARD.lock();
+        if global_cb
+            .as_ref()
+            .is_some_and(|clipboard| clipboard.inner.serve_stopped.load(Ordering::Relaxed))
+        {
+            drop(global_cb.take());
+        }
         if let Some(global_cb) = &*global_cb {
+            if !global_cb.inner.endpoint.can_share(&endpoint) {
+                return Err(Error::unknown(
+                    "the clipboard is already attached to another X11 display",
+                ));
+            }
+            global_cb
+                .inner
+                .marker
+                .verify(window, screen)
+                .map_err(into_unknown)?;
             return Ok(Self {
                 inner: Arc::clone(&global_cb.inner),
             });
         }
         // At this point we know that the clipboard does not exist.
-        let ctx = Arc::new(Inner::new(display)?);
+        let ctx = Arc::new(Inner::new(endpoint)?);
+        ctx.marker.verify(window, screen).map_err(into_unknown)?;
         let join_handle = std::thread::Builder::new()
             .name("Clipboard".to_owned())
             .spawn({
@@ -1087,7 +1104,11 @@ impl Drop for Clipboard {
         // We start with locking the global guard to prevent race
         // conditions below.
         let mut global_cb = CLIPBOARD.lock();
-        if Arc::strong_count(&self.inner) == MIN_OWNERS {
+        if global_cb
+            .as_ref()
+            .is_some_and(|clipboard| Arc::ptr_eq(&self.inner, &clipboard.inner))
+            && Arc::strong_count(&self.inner) == MIN_OWNERS
+        {
             // If the are the only owners of the clipboard are ourselves and
             // the global object, then we should destroy the global object,
             // and send the data to the clipboard manager.

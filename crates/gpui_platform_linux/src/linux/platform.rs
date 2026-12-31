@@ -305,7 +305,7 @@ pub(crate) struct LinuxPlatform {
     transition_waiter: RefCell<Option<oneshot::Sender<anyhow::Result<()>>>>,
 }
 
-/// Optional Wayland connection inputs from process startup or an explicit attachment request.
+/// Optional connection inputs from process startup or an explicit attachment request.
 #[derive(Default)]
 struct StartupEnvironment {
     #[cfg(feature = "wayland")]
@@ -313,6 +313,8 @@ struct StartupEnvironment {
     /// A connection opened by the process that started us or supplied by the attaching app.
     #[cfg(feature = "wayland")]
     wayland_socket: Option<std::os::unix::net::UnixStream>,
+    #[cfg(feature = "x11")]
+    x11_socket_opener: Option<gpui::X11SocketOpener>,
 }
 
 impl LinuxPlatform {
@@ -323,6 +325,8 @@ impl LinuxPlatform {
             activation_token: crate::linux::take_startup_activation_token_from_environment(),
             #[cfg(feature = "wayland")]
             wayland_socket: crate::linux::take_wayland_socket_from_environment(),
+            #[cfg(feature = "x11")]
+            x11_socket_opener: None,
         };
         let event_loop = EventLoop::try_new().expect("failed to create Linux event loop");
         let (common, main_receiver, power_receiver) = LinuxCommon::new(event_loop.get_signal());
@@ -392,11 +396,10 @@ impl LinuxPlatform {
     ///
     /// `startup` is only given for the connection made when the platform is created.
     #[cfg_attr(
-        not(feature = "wayland"),
+        not(any(feature = "wayland", feature = "x11")),
         allow(
             unused_variables,
-            reason = "only Wayland uses the startup environment, and without a display backend \
-                      `Backend` has no variants"
+            reason = "without a display backend `Backend` has no variants"
         )
     )]
     fn connect(
@@ -429,6 +432,7 @@ impl LinuxPlatform {
                 loop_handle,
                 common,
                 environment,
+                startup.x11_socket_opener,
             )?)),
         }
     }
@@ -710,6 +714,32 @@ impl Platform for LinuxPlatform {
             StartupEnvironment {
                 wayland_socket: Some(socket),
                 activation_token: None,
+                #[cfg(feature = "x11")]
+                x11_socket_opener: None,
+            },
+        )
+    }
+
+    #[cfg(feature = "x11")]
+    fn request_windowing_with_x11_socket_opener(
+        &self,
+        environment: GraphicalEnvironment,
+        opener: gpui::X11SocketOpener,
+    ) -> Task<anyhow::Result<()>> {
+        if !matches!(
+            select_backend(self.allowed_modes, &environment),
+            Some(Backend::X11)
+        ) {
+            return Task::ready(Err(anyhow!("the environment does not select X11")));
+        }
+        self.request_mode(
+            WindowingRequest::Windowed(environment),
+            StartupEnvironment {
+                x11_socket_opener: Some(opener),
+                #[cfg(feature = "wayland")]
+                activation_token: None,
+                #[cfg(feature = "wayland")]
+                wayland_socket: None,
             },
         )
     }
@@ -725,6 +755,24 @@ impl Platform for LinuxPlatform {
             return Err(anyhow!("this platform has no X11 connection"));
         };
         connection.uses_filesystem_socket()
+    }
+
+    #[cfg(feature = "x11")]
+    fn x11_selected_endpoint(&self) -> anyhow::Result<gpui::X11Endpoint> {
+        let connection = self.connection.borrow();
+        let DisplayConnection::X11(connection) = &*connection else {
+            return Err(anyhow!("this platform has no X11 connection"));
+        };
+        connection.selected_endpoint()
+    }
+
+    #[cfg(feature = "x11")]
+    fn x11_tcp_verifier(&self) -> anyhow::Result<gpui::X11TcpVerifier> {
+        let connection = self.connection.borrow();
+        let DisplayConnection::X11(connection) = &*connection else {
+            return Err(anyhow!("this platform has no X11 connection"));
+        };
+        Ok(connection.tcp_verifier())
     }
 
     fn graphical_environment(&self) -> Option<GraphicalEnvironment> {

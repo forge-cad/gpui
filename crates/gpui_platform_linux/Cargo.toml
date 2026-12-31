@@ -41,10 +41,13 @@ x11 = [
     "ashpd",
 
     "as-raw-xcb-connection",
+    "dep:gethostname",
+    "dep:libloading",
     "x11rb",
     "xkbcommon/x11",
     "xim",
     "open",
+    "uuid/v4",
     "scap?/x11",
 ]
 screen-capture = [
@@ -113,6 +116,8 @@ wayland-protocols-wlr = { version = "0.3.9", features = [
 
 # X11
 as-raw-xcb-connection = { version = "1", optional = true }
+gethostname = { workspace = true, optional = true }
+libloading = { workspace = true, optional = true }
 x11rb = { version = "0.13.1", features = [
     "allow-unsafe-code",
     "xkb",
@@ -131,6 +136,7 @@ xim = { features = [
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dev-dependencies]
 gpui = { path = "../../crates/gpui", default-features = false , package = "gpui", features = ["test-support"] }
+tempfile.workspace = true
 
 [package.metadata.cargo-shear]
 ignored = ["scap"]

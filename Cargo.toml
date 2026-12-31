@@ -84,6 +84,7 @@ flume = { version = "0.12", default-features = false, features = ["async"] }
 foreign-types = "0.5"
 futures = "0.3.34"
 futures-concurrency = "7.7.1"
+gethostname = "1.1"
 hdrhistogram = { version = "7", default-features = false }
 heapless = "0.9.2"
 heck = "0.5"
@@ -96,6 +97,7 @@ itertools = "0.14.0"
 jiff = "0.2"
 js-sys = "0.3"
 libc = "0.2"
+libloading = "0.8"
 log = { version = "0.4", default-features = false, features = ["std"] }
 mach2 = "0.6"
 notify-rust = "4"
@@ -143,6 +145,7 @@ strum = { version = "0.28", features = ["derive"] }
 swash = "0.2.6"
 syn = { version = "2.0", default-features = false, features = ["proc-macro"] }
 taffy = { version = "=0.16.1", default-features = false }
+tempfile = "3"
 thiserror = "2.0.12"
 unicode-bidi = { version = "0.3.18", default-features = false, features = ["hardcoded-data"] }
 unicode-script = "0.5.7"

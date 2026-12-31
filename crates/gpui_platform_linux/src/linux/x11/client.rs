@@ -46,6 +46,7 @@ use super::{
     ButtonOrScroll, ScrollDirection, X11Display, X11WindowStatePtr, XcbAtoms, XimCallbackEvent,
     XimHandler, button_or_scroll_from_event_detail, check_reply,
     clipboard::{self, Clipboard},
+    clipboard_endpoint::connect_window,
     get_reply, get_valuator_axis_index, handle_connection_error, modifiers_from_state,
     pressed_button_from_mask, xcb_flush,
 };
@@ -190,6 +191,7 @@ pub struct X11ClientState {
     registrations: Vec<RegistrationToken>,
     /// The environment this connection was made in, without its activation token.
     graphical_environment: GraphicalEnvironment,
+    selected_endpoint: Option<gpui::X11Endpoint>,
 
     pub(crate) last_click: Instant,
     pub(crate) last_mouse_button: Option<MouseButton>,
@@ -371,6 +373,7 @@ impl X11Connection {
         handle: LoopHandle<'static, ()>,
         common: Rc<RefCell<LinuxCommon>>,
         environment: &GraphicalEnvironment,
+        socket_opener: Option<gpui::X11SocketOpener>,
     ) -> anyhow::Result<Self> {
         let display = environment
             .x11_display
@@ -379,10 +382,9 @@ impl X11Connection {
             .context("DISPLAY is not set")?
             .to_str()
             .context("DISPLAY is not valid UTF-8")?;
-        let display_name =
-            std::ffi::CString::new(display).context("X display name contains a NUL byte")?;
-        let (xcb_connection, x_root_index) = XCBConnection::connect(Some(&display_name))
-            .with_context(|| format!("failed to connect to X server {display:?}"))?;
+        let (xcb_connection, x_root_index, clipboard_endpoint) =
+            connect_window(display, socket_opener)
+                .with_context(|| format!("failed to connect to X server {display:?}"))?;
         xcb_connection.prefetch_extension_information(xkb::X11_EXTENSION_NAME)?;
         xcb_connection.prefetch_extension_information(randr::X11_EXTENSION_NAME)?;
         xcb_connection.prefetch_extension_information(render::X11_EXTENSION_NAME)?;
@@ -485,7 +487,9 @@ impl X11Connection {
             .reply()
             .context("Failed to initialize cursor theme handler")?;
 
-        let clipboard = Clipboard::new(display).context("Failed to initialize clipboard")?;
+        let selected_endpoint = clipboard_endpoint.endpoint();
+        let clipboard = Clipboard::new(clipboard_endpoint, &xcb_connection, x_root_index)
+            .context("Failed to initialize clipboard")?;
 
         let screen = &xcb_connection.setup().roots[x_root_index];
         let compositor_gpu = detect_compositor_gpu(&xcb_connection, screen);
@@ -525,6 +529,7 @@ impl X11Connection {
 
                 xkb_context,
                 xcb_connection,
+                selected_endpoint,
                 xkb_device_id,
                 client_side_decorations_supported,
                 x_root_index,
@@ -649,6 +654,17 @@ impl X11Client {
 
     pub(crate) fn has_windows(&self) -> bool {
         !self.0.borrow().windows.is_empty()
+    }
+
+    pub(crate) fn selected_endpoint(&self) -> anyhow::Result<gpui::X11Endpoint> {
+        self.0
+            .borrow()
+            .selected_endpoint
+            .context("the X11 connection was not attached with a numbered socket opener")
+    }
+
+    pub(crate) fn tcp_verifier(&self) -> gpui::X11TcpVerifier {
+        self.0.borrow().clipboard.tcp_verifier()
     }
 
     pub(crate) fn uses_filesystem_socket(&self) -> anyhow::Result<bool> {

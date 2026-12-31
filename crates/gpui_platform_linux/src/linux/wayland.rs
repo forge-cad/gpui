@@ -2,6 +2,8 @@ mod client;
 mod clipboard;
 mod cursor;
 mod display;
+mod initial_presentation;
+mod initial_window_event;
 mod popup;
 mod serial;
 mod window;

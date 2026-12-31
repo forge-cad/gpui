@@ -48,6 +48,8 @@ use gpui::{
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 
+use super::initial_presentation::InitialPresentation;
+
 #[derive(Default)]
 pub(crate) struct Callbacks {
     request_frame: Option<Box<dyn FnMut(RequestFrameOptions)>>,
@@ -141,6 +143,7 @@ pub struct WaylandWindowState {
     redraw_requested: bool,
     presentation: PresentationState,
     pending_frame_callback: Option<wl_callback::WlCallback>,
+    initial_presentation: InitialPresentation,
     in_progress_configure: Option<InProgressConfigure>,
     resize_throttle: bool,
     in_progress_window_controls: Option<WindowControls>,
@@ -648,6 +651,7 @@ impl WaylandWindowState {
             redraw_requested: false,
             presentation: PresentationState::Unpresented,
             pending_frame_callback: None,
+            initial_presentation: InitialPresentation::default(),
             in_progress_window_controls: None,
             window_controls: WindowControls::default(),
             client_inset: None,
@@ -785,6 +789,7 @@ impl Drop for WaylandWindow {
         self.0.frame_loop.set(FrameLoop::Parked);
 
         let mut state = self.0.state.borrow_mut();
+        state.initial_presentation.close();
         let surface_id = state.surface.id();
 
         if let Some(parent) = state.parent.as_ref() {
@@ -953,8 +958,12 @@ impl WaylandWindowStatePtr {
     }
 
     pub fn frame(&self, signal_at: Option<Instant>, signal_source: FrameRequestSource) {
-        self.frame_loop.set(FrameLoop::Ticking);
         let mut state = self.state.borrow_mut();
+        if state.initial_presentation.is_canceled() {
+            self.frame_loop.set(FrameLoop::Parked);
+            return;
+        }
+        self.frame_loop.set(FrameLoop::Ticking);
         state.resize_throttle = false;
         // GPUI may throttle this tick without calling draw, so leave the request
         // latched until a draw actually reaches the renderer.
@@ -981,6 +990,10 @@ impl WaylandWindowStatePtr {
 
     fn complete_frame(&self) {
         let mut state = self.state.borrow_mut();
+        if state.initial_presentation.is_canceled() {
+            self.frame_loop.set(FrameLoop::Parked);
+            return;
+        }
 
         let frame_loop = self.frame_loop.get();
         if frame_loop == FrameLoop::AwaitingCallback {
@@ -1197,7 +1210,10 @@ impl WaylandWindowStatePtr {
             let initial_configure = self.frame_loop.get() == FrameLoop::Unconfigured;
             update_window(state);
             if initial_configure {
-                self.frame(None, FrameRequestSource::NativeCallback);
+                let allowed = self.state.borrow_mut().initial_presentation.configure();
+                if allowed {
+                    self.frame(None, FrameRequestSource::NativeCallback);
+                }
             } else {
                 self.request_redraw();
             }
@@ -1754,6 +1770,22 @@ impl rwh::HasDisplayHandle for WaylandWindow {
 }
 
 impl PlatformWindow for WaylandWindow {
+    fn set_initial_presentation_guard(&self, guard: Rc<dyn Fn() -> bool>) {
+        self.borrow_mut().initial_presentation.guard = Some(guard);
+    }
+
+    fn wait_for_initial_configure(&self) -> gpui::Task<anyhow::Result<()>> {
+        let mut state = self.borrow_mut();
+        let executor = state.globals.executor.clone();
+        state.initial_presentation.configured.wait(&executor)
+    }
+
+    fn wait_for_first_frame_submission(&self) -> gpui::Task<anyhow::Result<()>> {
+        let mut state = self.borrow_mut();
+        let executor = state.globals.executor.clone();
+        state.initial_presentation.first_frame.wait(&executor)
+    }
+
     fn bounds(&self) -> Bounds<Pixels> {
         self.borrow().bounds
     }
@@ -2080,6 +2112,9 @@ impl PlatformWindow for WaylandWindow {
     fn draw(&self, scene: &Scene) {
         let mut state = self.borrow_mut();
         let state = &mut *state;
+        if !state.initial_presentation.can_present() {
+            return;
+        }
         let Some(renderer) = &mut state.renderer else {
             return;
         };
@@ -2112,7 +2147,10 @@ impl PlatformWindow for WaylandWindow {
             let callback = state.surface.frame(&state.globals.qh, state.surface.id());
             state.pending_frame_callback = Some(callback);
         }
-        if renderer.draw(scene) {
+        if state
+            .initial_presentation
+            .draw(|can_present| renderer.draw_with_presentation_guard(scene, can_present))
+        {
             state.presentation = PresentationState::Presented;
             self.0.frame_loop.set(FrameLoop::AwaitingCallback);
         } else {

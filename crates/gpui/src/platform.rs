@@ -2,6 +2,11 @@ mod app_menu;
 mod keyboard;
 mod keystroke;
 mod platform_info;
+mod x11_endpoint;
+mod x11_transport;
+
+pub use self::x11_endpoint::X11Endpoint;
+pub use self::x11_transport::X11Transport;
 
 #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
 #[expect(missing_docs)]
@@ -390,6 +395,17 @@ bitflags::bitflags! {
 
 pub use platform_info::{OperatingSystem, PlatformInfo, PlatformTarget};
 
+/// Opens a fresh connection to the same inspected X11 filesystem socket on every call.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub type X11SocketOpener =
+    Arc<dyn Fn() -> std::io::Result<std::os::unix::net::UnixStream> + Send + Sync>;
+
+/// A read-only test of whether a connected TCP stream reaches the attached X11 server.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub type X11TcpVerifier = Arc<
+    dyn Fn(std::net::TcpStream, usize, std::time::Instant) -> anyhow::Result<bool> + Send + Sync,
+>;
+
 #[expect(missing_docs)]
 pub trait Platform: 'static {
     /// Returns the host OS and application target reported by this backend.
@@ -420,6 +436,17 @@ pub trait Platform: 'static {
     ) -> Task<anyhow::Result<()>> {
         Task::ready(Err(anyhow::anyhow!(
             "this platform cannot attach to a connected Wayland socket"
+        )))
+    }
+    /// Switches to X11, using the opener if the display selects a filesystem socket.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn request_windowing_with_x11_socket_opener(
+        &self,
+        _environment: GraphicalEnvironment,
+        _opener: X11SocketOpener,
+    ) -> Task<anyhow::Result<()>> {
+        Task::ready(Err(anyhow::anyhow!(
+            "this platform cannot attach to an inspected X11 socket"
         )))
     }
     fn restart(&self, binary_path: Option<PathBuf>, arguments: Vec<OsString>);
@@ -463,6 +490,17 @@ pub trait Platform: 'static {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>>;
+
+    /// Opens a native window, checking the guard before any presentation during creation.
+    /// Backends that defer presentation use the check at mapping or initial configure.
+    fn open_window_with_presentation_guard(
+        &self,
+        handle: AnyWindowHandle,
+        options: WindowParams,
+        _can_present: Option<&dyn Fn() -> bool>,
+    ) -> anyhow::Result<Box<dyn PlatformWindow>> {
+        self.open_window(handle, options)
+    }
 
     /// Returns the appearance of the application's windows.
     fn window_appearance(&self) -> WindowAppearance;
@@ -628,6 +666,23 @@ pub trait Platform: 'static {
     /// Reports whether the connected X11 server uses a filesystem-backed Unix socket.
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     fn x11_uses_filesystem_socket(&self) -> anyhow::Result<bool> {
+        Err(anyhow::anyhow!("this platform has no X11 connection"))
+    }
+    /// Reports the transport selected for a numbered X11 display attachment.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn x11_selected_transport(&self) -> anyhow::Result<X11Transport> {
+        self.x11_selected_endpoint().map(X11Endpoint::transport)
+    }
+    /// Reports the verified endpoint for a numbered X11 display attachment.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn x11_selected_endpoint(&self) -> anyhow::Result<X11Endpoint> {
+        Err(anyhow::anyhow!(
+            "this platform has no numbered X11 connection"
+        ))
+    }
+    /// Snapshots the verifier for the currently attached X11 server.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn x11_tcp_verifier(&self) -> anyhow::Result<X11TcpVerifier> {
         Err(anyhow::anyhow!("this platform has no X11 connection"))
     }
     fn app_path(&self) -> Result<PathBuf>;
@@ -1505,6 +1560,16 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         Decorations::Server
     }
     fn set_app_id(&mut self, _app_id: &str) {}
+    /// Installs a liveness check for backends that present after native creation returns.
+    fn set_initial_presentation_guard(&self, _guard: Rc<dyn Fn() -> bool>) {}
+    /// Waits for the initial native configure on backends that require one.
+    fn wait_for_initial_configure(&self) -> Task<anyhow::Result<()>> {
+        Task::ready(Ok(()))
+    }
+    /// Waits for the first buffer submission on backends with asynchronous initial presentation.
+    fn wait_for_first_frame_submission(&self) -> Task<anyhow::Result<()>> {
+        Task::ready(Ok(()))
+    }
     fn map_window(&mut self) -> anyhow::Result<()> {
         Ok(())
     }

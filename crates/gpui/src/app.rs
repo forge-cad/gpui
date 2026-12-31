@@ -1485,6 +1485,24 @@ impl App {
         self.platform.x11_uses_filesystem_socket()
     }
 
+    /// Reports the transport selected by [`App::request_windowing_with_x11_socket_opener`].
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn x11_selected_transport(&self) -> anyhow::Result<crate::X11Transport> {
+        self.platform.x11_selected_transport()
+    }
+
+    /// Reports the endpoint selected by [`App::request_windowing_with_x11_socket_opener`].
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn x11_selected_endpoint(&self) -> anyhow::Result<crate::X11Endpoint> {
+        self.platform.x11_selected_endpoint()
+    }
+
+    /// Snapshots a verifier for the attached X11 server for use on a background thread.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn x11_tcp_verifier(&self) -> anyhow::Result<crate::X11TcpVerifier> {
+        self.platform.x11_tcp_verifier()
+    }
+
     /// Switches to Wayland using an already connected stream.
     /// The environment describes the session for applications launched by GPUI.
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -1500,6 +1518,24 @@ impl App {
         }
         self.platform
             .request_windowing_with_wayland_socket(environment, socket)
+    }
+
+    /// Switches to a numbered X11 display using one endpoint for windows and the clipboard.
+    /// If the selector chooses a filesystem socket, GPUI opens all connections through `opener`.
+    /// Return `NotFound` or `ConnectionRefused` for an unavailable filesystem endpoint.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn request_windowing_with_x11_socket_opener(
+        &self,
+        environment: crate::GraphicalEnvironment,
+        opener: crate::X11SocketOpener,
+    ) -> Task<anyhow::Result<()>> {
+        if !self.windows.is_empty() {
+            return Task::ready(Err(anyhow::anyhow!(
+                "cannot switch windowing modes while windows are open"
+            )));
+        }
+        self.platform
+            .request_windowing_with_x11_socket_opener(environment, opener)
     }
 
     /// The environment of the display server the platform is connected to, or `None` while
@@ -1793,6 +1829,40 @@ impl App {
         options: crate::WindowOptions,
         build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
     ) -> Task<anyhow::Result<WindowHandle<V>>> {
+        self.open_window_if(options, || true, build_root_view)
+    }
+
+    /// Opens a window if `can_open` still returns true when the queued creation starts.
+    pub fn open_window_if<V: 'static + Render>(
+        &mut self,
+        options: crate::WindowOptions,
+        can_open: impl FnOnce() -> bool + 'static,
+        build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
+    ) -> Task<anyhow::Result<WindowHandle<V>>> {
+        self.queue_window_creation(move |cx| {
+            anyhow::ensure!(can_open(), "window creation was canceled");
+            cx.open_window_sync(options, build_root_view)
+        })
+    }
+
+    /// Checks `can_open` when queued creation starts and before initial presentation on
+    /// macOS, Windows, X11, and Wayland.
+    pub fn open_window_guarded<V: 'static + Render>(
+        &mut self,
+        options: crate::WindowOptions,
+        can_open: impl Fn() -> bool + 'static,
+        build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
+    ) -> Task<anyhow::Result<WindowHandle<V>>> {
+        self.queue_window_creation(move |cx| {
+            anyhow::ensure!(can_open(), "window creation was canceled");
+            cx.open_window_sync_with_map_guard(options, Some(Rc::new(can_open)), build_root_view)
+        })
+    }
+
+    fn queue_window_creation<V: 'static + Render>(
+        &mut self,
+        open: impl FnOnce(&mut App) -> anyhow::Result<WindowHandle<V>> + 'static,
+    ) -> Task<anyhow::Result<WindowHandle<V>>> {
         if self.quitting {
             return Task::ready(Err(anyhow::anyhow!("app is quitting")));
         }
@@ -1801,7 +1871,7 @@ impl App {
                 if cx.quitting {
                     anyhow::bail!("app is quitting");
                 }
-                cx.open_window_sync(options, build_root_view)
+                open(cx)
             })
         })
     }
@@ -1811,10 +1881,19 @@ impl App {
         options: crate::WindowOptions,
         build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
     ) -> anyhow::Result<WindowHandle<V>> {
+        self.open_window_sync_with_map_guard(options, None, build_root_view)
+    }
+
+    fn open_window_sync_with_map_guard<V: 'static + Render>(
+        &mut self,
+        options: crate::WindowOptions,
+        can_map: Option<Rc<dyn Fn() -> bool>>,
+        build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
+    ) -> anyhow::Result<WindowHandle<V>> {
         self.update(|cx| {
             let id = cx.windows.insert(None);
             let handle = WindowHandle::new(id);
-            match Window::new(handle.into(), options, cx) {
+            match Window::new(handle.into(), options, can_map, cx) {
                 Ok(mut window) => {
                     cx.window_update_stack.push(WindowUpdateEntry {
                         window_id: id,
@@ -4185,6 +4264,67 @@ mod test {
         );
         assert!(cx.windows().is_empty());
         cx.update(|cx| cx.quitting = false);
+    }
+
+    #[gpui::test]
+    async fn open_window_if_rechecks_a_queued_request(cx: &mut TestAppContext) {
+        let live = std::rc::Rc::new(std::cell::Cell::new(true));
+        let pending = cx.update(|app| {
+            let live = live.clone();
+            app.open_window_if::<Empty>(
+                WindowOptions::default(),
+                move || live.get(),
+                |_, _| panic!("a canceled request must not build a view"),
+            )
+        });
+        live.set(false);
+        assert_eq!(
+            pending.await.unwrap_err().to_string(),
+            "window creation was canceled"
+        );
+        assert!(cx.windows().is_empty());
+
+        let next = cx.update(|app| {
+            app.open_window_if(
+                WindowOptions::default(),
+                || true,
+                |_, app| app.new(|_| Empty),
+            )
+        });
+        assert!(next.await.is_ok());
+        assert_eq!(cx.windows().len(), 1);
+    }
+
+    #[gpui::test]
+    async fn open_window_guarded_rechecks_before_mapping(cx: &mut TestAppContext) {
+        let checks = std::rc::Rc::new(std::cell::Cell::new(0));
+        let pending = cx.update(|app| {
+            let checks = checks.clone();
+            app.open_window_guarded::<Empty>(
+                WindowOptions::default(),
+                move || {
+                    checks.set(checks.get() + 1);
+                    checks.get() == 1
+                },
+                |_, _| panic!("a canceled request must not build a view"),
+            )
+        });
+        assert_eq!(
+            pending.await.unwrap_err().to_string(),
+            "window mapping was canceled"
+        );
+        assert_eq!(checks.get(), 2);
+        assert!(cx.windows().is_empty());
+
+        let next = cx.update(|app| {
+            app.open_window_guarded(
+                WindowOptions::default(),
+                || true,
+                |_, app| app.new(|_| Empty),
+            )
+        });
+        assert!(next.await.is_ok());
+        assert_eq!(cx.windows().len(), 1);
     }
 
     #[gpui::test]

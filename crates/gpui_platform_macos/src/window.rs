@@ -1039,6 +1039,7 @@ impl MacWindow {
         background_executor: BackgroundExecutor,
         renderer_context: renderer::Context,
         marker: MainThreadMarker,
+        mut can_present: Option<&dyn Fn() -> bool>,
     ) -> Result<Self> {
         autoreleasepool(|_| unsafe {
             let renderer = renderer::new_renderer(renderer_context, false, use_display_p3)?;
@@ -1291,6 +1292,13 @@ impl MacWindow {
             let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
             let main_window: *mut AnyObject = msg_send![app, mainWindow];
             let mut sheet_parent = None;
+            let mut check_first_presentation = || -> Result<()> {
+                anyhow::ensure!(
+                    can_present.take().is_none_or(|check| check()),
+                    "window presentation was canceled"
+                );
+                Ok(())
+            };
 
             // SAFETY: This is the live GPUIView (an NSView subclass) added to the
             // content view above, and window creation runs on the main thread.
@@ -1339,6 +1347,7 @@ impl MacWindow {
                                 active_sheet
                             }
                         };
+                        check_first_presentation()?;
                         let _: () = msg_send![parent, beginSheet: native_window, completionHandler: None::<&block2::Block<dyn Fn(NSInteger)>>];
                         sheet_parent = Some(parent);
                     }
@@ -1364,6 +1373,7 @@ impl MacWindow {
                     let main_window_visible: Bool = msg_send![main_window, isVisible];
 
                     if main_window_can_tab == Bool::YES && main_window_visible == Bool::YES {
+                        check_first_presentation()?;
                         let _: () = msg_send![main_window, addTabbedWindow: native_window, ordered: NSWindowOrderingMode::Above];
 
                         // Ensure the window is visible immediately after adding the tab, since the tab bar is updated with a new entry at this point.
@@ -1376,11 +1386,13 @@ impl MacWindow {
                 }
             }
 
-            if focus && show {
-                let _: () =
-                    msg_send![native_window, makeKeyAndOrderFront: ptr::null_mut::<AnyObject>()];
-            } else if show {
-                let _: () = msg_send![native_window, orderFront: ptr::null_mut::<AnyObject>()];
+            if show {
+                check_first_presentation()?;
+                if focus {
+                    let _: () = msg_send![native_window, makeKeyAndOrderFront: ptr::null_mut::<AnyObject>()];
+                } else {
+                    let _: () = msg_send![native_window, orderFront: ptr::null_mut::<AnyObject>()];
+                }
             }
 
             // Set the initial position of the window to the specified origin.

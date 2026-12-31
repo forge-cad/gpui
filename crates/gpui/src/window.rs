@@ -1929,6 +1929,7 @@ impl Window {
     pub(crate) fn new(
         handle: AnyWindowHandle,
         options: WindowOptions,
+        can_map: Option<Rc<dyn Fn() -> bool>>,
         cx: &mut App,
     ) -> Result<Self> {
         let WindowOptions {
@@ -1983,7 +1984,7 @@ impl Window {
                 .map(Window::window_bounds);
             default_bounds(active_window_bounds, display.as_deref())
         });
-        let mut platform_window = cx.platform.open_window(
+        let mut platform_window = cx.platform.open_window_with_presentation_guard(
             handle,
             WindowParams {
                 bounds: window_bounds.get_bounds(),
@@ -2004,6 +2005,7 @@ impl Window {
                 #[cfg(target_os = "macos")]
                 use_display_p3,
             },
+            can_map.as_deref(),
         )?;
 
         let tab_bar_visible = platform_window.tab_bar_visible();
@@ -2721,7 +2723,11 @@ impl Window {
             platform_window.set_app_id(&app_id);
         }
 
-        platform_window.map_window().unwrap();
+        if let Some(can_map) = can_map {
+            anyhow::ensure!(can_map(), "window mapping was canceled");
+            platform_window.set_initial_presentation_guard(can_map);
+        }
+        platform_window.map_window()?;
 
         Ok(Window {
             handle,
@@ -2944,6 +2950,19 @@ impl Window {
             "gpu": platform_window.gpu_specs(),
             "platform": platform_window.debug_state(),
         })
+    }
+
+    /// Waits for the first native configure if this window's backend requires one.
+    /// This task can be awaited outside the window update. It fails if the window closes
+    /// before configuring or its initial presentation guard rejects the configure.
+    pub fn wait_for_initial_configure(&self) -> Task<anyhow::Result<()>> {
+        self.platform_window.wait_for_initial_configure()
+    }
+
+    /// Waits for the client to submit the first frame on Wayland. Other backends
+    /// complete immediately. Await this task outside the window update.
+    pub fn wait_for_first_frame_submission(&self) -> Task<anyhow::Result<()>> {
+        self.platform_window.wait_for_first_frame_submission()
     }
 
     /// Whether the platform is presenting this window's frames (see
