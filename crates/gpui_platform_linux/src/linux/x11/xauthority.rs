@@ -1,5 +1,4 @@
 use std::{
-    env,
     ffi::{CStr, OsStr, c_char, c_int, c_ushort},
     io,
     os::unix::ffi::OsStrExt as _,
@@ -45,7 +44,11 @@ fn xdmcp_wrap() -> Option<XdmcpWrap> {
     })
 }
 
-fn lookup_local_record(display: u16, path: Option<&Path>) -> io::Result<Option<AuthorityRecord>> {
+fn lookup_local_record(
+    display: u16,
+    path: Option<&Path>,
+    fallback_hostname: Option<&OsStr>,
+) -> io::Result<Option<AuthorityRecord>> {
     let protocols = [XDM_AUTH, MIT_COOKIE];
     let protocols = &protocols[usize::from(xdmcp_wrap().is_none())..];
     let display = display.to_string();
@@ -59,8 +62,8 @@ fn lookup_local_record(display: u16, path: Option<&Path>) -> io::Result<Option<A
         Ok(record.filter(|(protocol, data)| *protocol != XDM_AUTH || data.len() == 16))
     };
     let credentials = lookup(&gethostname::gethostname())?;
-    match env::var_os("XAUTHLOCALHOSTNAME") {
-        Some(host) if credentials.is_none() => lookup(&host),
+    match fallback_hostname {
+        Some(host) if credentials.is_none() => lookup(host),
         _ => Ok(credentials),
     }
 }
@@ -225,8 +228,10 @@ unsafe extern "C" {
 #[cfg(test)]
 mod tests {
     use std::{
+        ffi::OsStr,
         fs,
         io::{self, Write as _},
+        os::unix::ffi::OsStrExt as _,
         path::Path,
     };
 
@@ -237,11 +242,11 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let missing = directory.path().join("missing-authority");
         assert!(matches!(
-            LocalAuthority::resolve(42, Some(&missing))?,
+            LocalAuthority::resolve(42, Some(&missing), None)?,
             LocalAuthority::Explicit(None)
         ));
         assert!(matches!(
-            LocalAuthority::resolve(42, Some(directory.path())),
+            LocalAuthority::resolve(42, Some(directory.path()), None),
             Err(error) if error.kind() == io::ErrorKind::InvalidInput
         ));
         Ok(())
@@ -252,10 +257,12 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let authority = directory.path().join("Xauthority");
         let mut file = fs::File::create(&authority)?;
+        let hostname = gethostname::gethostname();
+        let alias = [hostname.as_bytes(), b"-gpui-test-\xff"].concat();
         for (host, display, cookie) in [
             (b"other".as_slice(), b"42".as_slice(), &[1; 16]),
-            (b"desktop".as_slice(), b"99".as_slice(), &[2; 16]),
-            (b"desktop".as_slice(), b"42".as_slice(), &[3; 16]),
+            (alias.as_slice(), b"99".as_slice(), &[2; 16]),
+            (alias.as_slice(), b"42".as_slice(), &[3; 16]),
         ] {
             file.write_all(&FAMILY_LOCAL.to_be_bytes())?;
             for field in [host, display, MIT_COOKIE.to_bytes(), cookie] {
@@ -265,12 +272,18 @@ mod tests {
         }
         drop(file);
         assert_eq!(
-            lookup_file_authority(&authority, b"desktop", b"42", &[MIT_COOKIE])?,
+            LocalAuthority::resolve(42, Some(&authority), Some(OsStr::from_bytes(&alias)))?
+                .for_connection(42),
             Some((MIT_COOKIE, vec![3; 16])),
         );
-        assert!(lookup_file_authority(&authority, b"desktop", b"13", &[MIT_COOKIE])?.is_none());
+        assert!(lookup_file_authority(&authority, &alias, b"13", &[MIT_COOKIE])?.is_none());
         assert!(
-            LocalAuthority::resolve(42, Some(Path::new("")))?
+            LocalAuthority::resolve(42, Some(&authority), None)?
+                .for_connection(42)
+                .is_none()
+        );
+        assert!(
+            LocalAuthority::resolve(42, Some(Path::new("")), Some(OsStr::from_bytes(&alias)))?
                 .for_connection(42)
                 .is_none()
         );

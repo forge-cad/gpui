@@ -70,15 +70,17 @@ fn open_with_system_uses_x11_authority() {
     const DIRECTORY: &str = "GPUI_TEST_X11_LAUNCH_DIRECTORY";
     const CASE: &str = "GPUI_TEST_X11_AUTHORITY_CASE";
     const DISPLAY: &str = "GPUI_TEST_X11_DISPLAY_NUMBER";
+    const HOSTNAME: &str = "launcher-host";
     const MODES: WindowingModes = WindowingModes::HEADLESS.union(WindowingModes::X11);
 
     fn launch(cx: &mut AsyncApp) -> futures::future::LocalBoxFuture<'_, ()> {
         Box::pin(async move {
             let directory = PathBuf::from(env::var_os(DIRECTORY).unwrap());
-            let authority = match env::var(CASE).unwrap().as_str() {
-                "explicit" => Some(directory.join("override")),
-                "empty" => Some(PathBuf::new()),
-                "inherited" => None,
+            let (authority, hostname, expected_hostname) = match env::var(CASE).unwrap().as_str() {
+                "explicit" => (Some(directory.join("override")), Some(HOSTNAME), HOSTNAME),
+                "empty" => (Some(PathBuf::new()), None, "unset"),
+                "inherited" => (None, None, "inherited-host"),
+                "hostname-only" => (None, Some(HOSTNAME), HOSTNAME),
                 case => panic!("unexpected authority case {case}"),
             };
             let expected = authority
@@ -89,6 +91,7 @@ fn open_with_system_uses_x11_authority() {
             let environment = GraphicalEnvironment {
                 x11_display: Some(selector.clone().into()),
                 x11_authority_file: authority,
+                x11_authority_hostname: hostname.map(Into::into),
                 ..Default::default()
             };
             let attach = cx.update(|app| {
@@ -104,7 +107,10 @@ fn open_with_system_uses_x11_authority() {
             for _ in 0..500 {
                 match smol::fs::read_to_string(&result).await {
                     Ok(output) => {
-                        assert_eq!(output, format!("{selector}\n{}\n", expected.display()));
+                        assert_eq!(
+                            output,
+                            format!("{selector}\n{}\n{expected_hostname}\n", expected.display()),
+                        );
                         return;
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -124,13 +130,13 @@ fn open_with_system_uses_x11_authority() {
         return;
     }
 
-    for case in ["explicit", "empty", "inherited"] {
+    for case in ["explicit", "empty", "inherited", "hostname-only"] {
         let directory = tempfile::tempdir().unwrap();
         let (_server, display) = Xvfb::start("800x600x24").unwrap();
         let launcher = directory.path().join("xdg-open");
         fs::write(
             &launcher,
-            "#!/bin/sh\nprintf '%s\\n%s\\n' \"$DISPLAY\" \"${XAUTHORITY-unset}\" > \"$1.tmp\"\nmv \"$1.tmp\" \"$1\"\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$DISPLAY\" \"${XAUTHORITY-unset}\" \"${XAUTHLOCALHOSTNAME-unset}\" > \"$1.tmp\"\nmv \"$1.tmp\" \"$1\"\n",
         )
         .unwrap();
         fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
@@ -147,6 +153,7 @@ fn open_with_system_uses_x11_authority() {
                 .env(CASE, case)
                 .env(DISPLAY, display.to_string())
                 .env("PATH", path)
+                .env("XAUTHLOCALHOSTNAME", "inherited-host")
                 .env("XAUTHORITY", directory.path().join("inherited"));
         });
     }

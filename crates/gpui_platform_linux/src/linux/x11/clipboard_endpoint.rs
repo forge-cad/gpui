@@ -1,5 +1,5 @@
 use std::{
-    ffi::{CString, c_char, c_int, c_void},
+    ffi::{CString, OsString, c_char, c_int, c_void},
     net::SocketAddr,
     os::{fd::IntoRawFd as _, unix::net::UnixStream},
     path::PathBuf,
@@ -19,6 +19,7 @@ pub(super) enum ClipboardEndpoint {
         display: u16,
         screen: usize,
         authority_path: Option<PathBuf>,
+        authority_hostname: Option<OsString>,
     },
     Tcp {
         address: SocketAddr,
@@ -68,18 +69,21 @@ impl ClipboardEndpoint {
                     display,
                     screen,
                     authority_path,
+                    authority_hostname,
                 },
                 Self::Unix {
                     endpoint: right,
                     display: other_display,
                     screen: other_screen,
                     authority_path: other_authority_path,
+                    authority_hostname: other_authority_hostname,
                 },
             ) => {
                 left.matches(right)
                     && display == other_display
                     && screen == other_screen
                     && authority_path == other_authority_path
+                    && authority_hostname == other_authority_hostname
             }
             (
                 Self::Tcp {

@@ -4,7 +4,9 @@ mod abstract_relay;
 mod socket_redirect;
 
 use std::{
-    env, fs,
+    env,
+    ffi::OsStr,
+    fs,
     net::TcpStream,
     os::{
         linux::net::SocketAddrExt as _,
@@ -45,7 +47,12 @@ fn local_window_connects_when_the_selected_authority_is_missing() -> anyhow::Res
     let (_server, display) = Xvfb::start("800x600x24")?;
     let socket = socket_path(display);
     let opener: X11SocketOpener = Arc::new(move || UnixStream::connect(&socket));
-    let prepared = connect_window(&format!("unix/:{display}"), Some(opener), Some(&missing))?;
+    let prepared = connect_window(
+        &format!("unix/:{display}"),
+        Some(opener),
+        Some(&missing),
+        None,
+    )?;
     let screen = &prepared.connection.setup().roots[prepared.screen];
     assert_eq!(screen.width_in_pixels, 800);
     Ok(())
@@ -66,6 +73,8 @@ fn abstract_window_and_clipboard_use_the_selected_authority() -> anyhow::Result<
 fn check_local_window_and_clipboard_authority(
     selector: impl FnOnce(u16) -> String,
 ) -> anyhow::Result<()> {
+    const HOST_ALIAS: &str = "gpui-test-xauthority-host";
+
     let _test = CLIPBOARD_TEST.lock();
     let scratch = tempfile::tempdir()?;
     let authority = scratch.path().join("launcher-authority");
@@ -77,7 +86,6 @@ fn check_local_window_and_clipboard_authority(
         entry.extend(u16::try_from(field.len())?.to_be_bytes());
         entry.extend(field);
     }
-    fs::write(&authority, &entry)?;
     fs::write(&server_authority, &entry)?;
     *entry.last_mut().expect("cookie") = 0x62;
     fs::write(&wrong, entry)?;
@@ -90,18 +98,36 @@ fn check_local_window_and_clipboard_authority(
             "tcp",
         ],
     )?;
+    let mut entry = 256_u16.to_be_bytes().to_vec(); // FamilyLocal
+    for field in [
+        HOST_ALIAS.as_bytes(),
+        display.to_string().as_bytes(),
+        b"MIT-MAGIC-COOKIE-1",
+        &[0x61; 16],
+    ] {
+        entry.extend(u16::try_from(field.len())?.to_be_bytes());
+        entry.extend(field);
+    }
+    fs::write(&authority, entry)?;
     let socket = socket_path(display);
     let opener: X11SocketOpener = Arc::new(move || UnixStream::connect(&socket));
 
     let selector = selector(display);
     let missing = scratch.path().join("missing-authority");
-    let error = connect_window(&selector, Some(Arc::clone(&opener)), Some(&missing))
+    let error = connect_window(&selector, Some(Arc::clone(&opener)), Some(&missing), None)
         .err()
         .expect("the X server requires an authority cookie");
     assert!(format!("{error:#}").contains("XCB connection failed"));
-    assert!(connect_window(&selector, Some(Arc::clone(&opener)), Some(&wrong)).is_err());
-    let window = connect_window(&selector, Some(Arc::clone(&opener)), Some(&authority))?;
-    let reader = connect_window(&selector, Some(opener), Some(&authority))?;
+    assert!(connect_window(&selector, Some(Arc::clone(&opener)), Some(&wrong), None).is_err());
+    assert!(connect_window(&selector, Some(Arc::clone(&opener)), Some(&authority), None).is_err());
+    let hostname = Some(OsStr::new(HOST_ALIAS));
+    let window = connect_window(
+        &selector,
+        Some(Arc::clone(&opener)),
+        Some(&authority),
+        hostname,
+    )?;
+    let reader = connect_window(&selector, Some(opener), Some(&authority), hostname)?;
     fs::rename(&authority, &saved_authority)?;
     let clipboard = Inner::new(reader.clipboard_endpoint, &reader.authority)?;
     let owner = Clipboard::new(
@@ -147,7 +173,7 @@ fn windows_and_clipboard_use_the_same_transport() -> anyhow::Result<()> {
             UnixEndpoint::Filesystem(Arc::clone(&opener)),
         ),
     ] {
-        let prepared = connect_window(&selector, Some(Arc::clone(&opener)), None)?;
+        let prepared = connect_window(&selector, Some(Arc::clone(&opener)), None, None)?;
         let (window, screen) = (prepared.connection, prepared.screen);
         assert_eq!(window.setup().roots[screen].width_in_pixels, width);
 
@@ -158,6 +184,7 @@ fn windows_and_clipboard_use_the_same_transport() -> anyhow::Result<()> {
                 display,
                 screen,
                 authority_path: None,
+                authority_hostname: None,
             },
             &LocalAuthority::Process,
         )?;
@@ -189,7 +216,7 @@ fn windows_and_clipboard_use_the_same_transport() -> anyhow::Result<()> {
         );
 
         // A different owner on the chosen server makes the read use the reader connection.
-        let prepared = connect_window(&selector, Some(Arc::clone(&opener)), None)?;
+        let prepared = connect_window(&selector, Some(Arc::clone(&opener)), None, None)?;
         let owner = Clipboard::new(
             prepared.clipboard_endpoint,
             &prepared.authority,
@@ -224,6 +251,7 @@ fn clipboard_reads_survive_abstract_listener_replacement() -> anyhow::Result<()>
         &format!(":{display}"),
         Some(Arc::new(|| panic!("expected the abstract relay"))),
         None,
+        None,
     )?;
     let (window, screen) = (prepared.connection, prepared.screen);
     let original_endpoint = prepared
@@ -246,6 +274,7 @@ fn clipboard_reads_survive_abstract_listener_replacement() -> anyhow::Result<()>
             display: original,
             screen,
             authority_path: None,
+            authority_hostname: None,
         },
         &LocalAuthority::Process,
         &window,
@@ -261,6 +290,7 @@ fn clipboard_reads_survive_abstract_listener_replacement() -> anyhow::Result<()>
     let replacement = connect_window(
         &format!(":{display}"),
         Some(Arc::new(|| panic!("expected the replacement relay"))),
+        None,
         None,
     )?;
     assert_eq!(
@@ -304,10 +334,10 @@ fn tcp_clipboard_uses_xdm_authorization() -> anyhow::Result<()> {
         let opener: X11SocketOpener = Arc::new(|| panic!("expected a TCP connection"));
         let directory = tempfile::tempdir()?;
         let authority = directory.path().join("missing-authority");
-        let window = connect_window(&selector, Some(Arc::clone(&opener)), Some(&authority))?;
+        let window = connect_window(&selector, Some(Arc::clone(&opener)), Some(&authority), None)?;
         let clipboard = Inner::new(window.clipboard_endpoint, &window.authority)?;
         clipboard.marker.verify(&window.connection, window.screen)?;
-        let prepared = connect_window(&selector, Some(opener), Some(&authority))?;
+        let prepared = connect_window(&selector, Some(opener), Some(&authority), None)?;
         let owner = Clipboard::new(
             prepared.clipboard_endpoint,
             &prepared.authority,

@@ -238,6 +238,9 @@ pub struct GraphicalEnvironment {
     /// socket opener. An empty path disables lookup for those connections and is passed to children
     /// as an empty value. `None` uses the process's authority selection.
     pub x11_authority_file: Option<std::path::PathBuf>,
+    /// `XAUTHLOCALHOSTNAME`: fallback hostname for local X11 authority lookup and child processes.
+    /// When both authority settings are absent, local connections use the process's settings.
+    pub x11_authority_hostname: Option<OsString>,
     /// `XDG_RUNTIME_DIR`: the directory containing Wayland sockets.
     pub xdg_runtime_dir: Option<OsString>,
     /// `XDG_CURRENT_DESKTOP`: the session's desktop environment, such as `ubuntu:GNOME`.
@@ -334,6 +337,7 @@ impl GraphicalEnvironment {
             wayland_display: std::env::var_os("WAYLAND_DISPLAY"),
             x11_display: std::env::var_os("DISPLAY"),
             x11_authority_file: None,
+            x11_authority_hostname: std::env::var_os("XAUTHLOCALHOSTNAME"),
             xdg_runtime_dir: std::env::var_os("XDG_RUNTIME_DIR"),
             current_desktop: std::env::var_os("XDG_CURRENT_DESKTOP"),
             activation_token: None,
@@ -342,7 +346,7 @@ impl GraphicalEnvironment {
 
     /// Sets this environment's display variables on `command`, and removes the ones it doesn't
     /// set, so the program connects to this graphical session rather than the one this process
-    /// started in. Sets `XAUTHORITY` only when `x11_authority_file` is explicit, and leaves
+    /// started in. Applies the explicit X11 authority settings when provided and leaves
     /// `XDG_ACTIVATION_TOKEN` alone.
     pub fn apply_to(&self, command: &mut std::process::Command) {
         for (name, value) in [
@@ -357,6 +361,11 @@ impl GraphicalEnvironment {
         }
         if let Some(path) = &self.x11_authority_file {
             command.env("XAUTHORITY", path);
+        }
+        if let Some(hostname) = &self.x11_authority_hostname {
+            command.env("XAUTHLOCALHOSTNAME", hostname);
+        } else if self.x11_authority_file.is_some() {
+            command.env_remove("XAUTHLOCALHOSTNAME");
         }
     }
 
