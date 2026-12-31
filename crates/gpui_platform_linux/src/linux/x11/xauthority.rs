@@ -1,5 +1,5 @@
 use std::{
-    ffi::{CStr, OsStr, c_char, c_int, c_ushort},
+    ffi::{CStr, OsStr, OsString, c_char, c_int, c_ushort},
     io,
     os::unix::ffi::OsStrExt as _,
     path::Path,
@@ -34,6 +34,7 @@ static XDMCP: LazyLock<Option<Library>> = LazyLock::new(|| {
 });
 
 type AuthorityRecord = (&'static CStr, Vec<u8>);
+type AuthoritySelection = (AuthorityRecord, Option<OsString>);
 
 fn xdmcp_wrap() -> Option<XdmcpWrap> {
     XDMCP.as_ref().and_then(|library| {
@@ -48,7 +49,7 @@ fn lookup_local_record(
     display: u16,
     path: Option<&Path>,
     fallback_hostname: Option<&OsStr>,
-) -> io::Result<Option<AuthorityRecord>> {
+) -> io::Result<Option<AuthoritySelection>> {
     let protocols = [XDM_AUTH, MIT_COOKIE];
     let protocols = &protocols[usize::from(xdmcp_wrap().is_none())..];
     let display = display.to_string();
@@ -61,11 +62,13 @@ fn lookup_local_record(
         };
         Ok(record.filter(|(protocol, data)| *protocol != XDM_AUTH || data.len() == 16))
     };
-    let credentials = lookup(&gethostname::gethostname())?;
-    match fallback_hostname {
-        Some(host) if credentials.is_none() => lookup(host),
-        _ => Ok(credentials),
+    if let Some(record) = lookup(&gethostname::gethostname())? {
+        return Ok(Some((record, None)));
     }
+    let Some(host) = fallback_hostname else {
+        return Ok(None);
+    };
+    Ok(lookup(host)?.map(|record| (record, Some(host.to_os_string()))))
 }
 
 fn lookup_authority(
@@ -243,7 +246,7 @@ mod tests {
         let missing = directory.path().join("missing-authority");
         assert!(matches!(
             LocalAuthority::resolve(42, Some(&missing), None)?,
-            (LocalAuthority::Explicit(None), _)
+            LocalAuthority::Explicit(None)
         ));
         assert!(matches!(
             LocalAuthority::resolve(42, Some(directory.path()), None),
@@ -274,20 +277,21 @@ mod tests {
         drop(file);
         assert_eq!(
             LocalAuthority::resolve(42, Some(&authority), Some(OsStr::from_bytes(&alias)))?
-                .0
                 .for_connection(42),
-            Some((MIT_COOKIE, vec![3; 16])),
+            Some((
+                (MIT_COOKIE, vec![3; 16]),
+                Some(OsStr::from_bytes(&alias).to_os_string())
+            )),
         );
         assert!(lookup_file_authority(&authority, &alias, b"13", &[MIT_COOKIE])?.is_none());
         assert!(
             LocalAuthority::resolve(42, Some(&authority), Some(OsStr::new("")))?
-                .0
                 .for_connection(42)
                 .is_none()
         );
         assert!(matches!(
             LocalAuthority::resolve(42, Some(Path::new("")), Some(OsStr::from_bytes(&alias)))?,
-            (LocalAuthority::Explicit(None), None)
+            LocalAuthority::Explicit(None)
         ));
         Ok(())
     }

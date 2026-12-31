@@ -135,10 +135,9 @@ fn attach_unix(
     authority_path: Option<&Path>,
     authority_hostname: Option<&OsStr>,
 ) -> anyhow::Result<PreparedX11Connection> {
-    let (authority, effective_hostname) =
-        LocalAuthority::resolve(display, authority_path, authority_hostname)
-            .context("failed to read the selected X11 authority file")?;
-    let connection = connect_unix(stream, display, screen, &authority)?;
+    let authority = LocalAuthority::resolve(display, authority_path, authority_hostname)
+        .context("failed to read the selected X11 authority file")?;
+    let (connection, used_fallback) = connect_unix(stream, display, screen, &authority)?;
     Ok(PreparedX11Connection {
         connection,
         screen,
@@ -147,7 +146,7 @@ fn attach_unix(
             display,
             screen,
             authority_path: authority_path.map(Path::to_path_buf),
-            authority_hostname: effective_hostname,
+            authority_hostname: used_fallback,
         },
         authority,
     })

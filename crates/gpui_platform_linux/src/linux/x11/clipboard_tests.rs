@@ -67,6 +67,7 @@ fn local_window_and_clipboard_use_the_selected_authority() -> anyhow::Result<()>
     run_clipboard_authority_scenario(
         "local_window_and_clipboard_use_the_selected_authority",
         None,
+        AuthorityHosts::Aliases,
         |display| format!("unix/:{display}"),
     )
 }
@@ -77,6 +78,7 @@ fn abstract_window_and_clipboard_use_the_selected_authority() -> anyhow::Result<
     run_clipboard_authority_scenario(
         "abstract_window_and_clipboard_use_the_selected_authority",
         None,
+        AuthorityHosts::Aliases,
         |display| format!(":{display}"),
     )
 }
@@ -87,18 +89,36 @@ fn empty_inherited_authority_hostname_shares_clipboard() -> anyhow::Result<()> {
     run_clipboard_authority_scenario(
         "empty_inherited_authority_hostname_shares_clipboard",
         Some(""),
+        AuthorityHosts::Machine,
         |display| format!("unix/:{display}"),
     )
+}
+
+#[test]
+#[ignore = "requires Xvfb"]
+fn unused_inherited_authority_hostname_shares_clipboard() -> anyhow::Result<()> {
+    run_clipboard_authority_scenario(
+        "unused_inherited_authority_hostname_shares_clipboard",
+        None,
+        AuthorityHosts::Machine,
+        |display| format!("unix/:{display}"),
+    )
+}
+
+enum AuthorityHosts {
+    Machine,
+    Aliases,
 }
 
 fn run_clipboard_authority_scenario(
     name: &str,
     inherited_hostname: Option<&str>,
+    authority_hosts: AuthorityHosts,
     selector: impl FnOnce(u16) -> String,
 ) -> anyhow::Result<()> {
     const CASE: &str = "GPUI_TEST_X11_CLIPBOARD_AUTHORITY_CASE";
     if env::var(CASE).as_deref() == Ok(name) {
-        return check_local_window_and_clipboard_authority(selector);
+        return check_local_window_and_clipboard_authority(selector, authority_hosts);
     }
 
     let test_name = format!("linux::x11::clipboard::tests::{name}");
@@ -127,6 +147,7 @@ fn run_clipboard_authority_scenario(
 
 fn check_local_window_and_clipboard_authority(
     selector: impl FnOnce(u16) -> String,
+    authority_hosts: AuthorityHosts,
 ) -> anyhow::Result<()> {
     let _test = CLIPBOARD_TEST.lock();
     let scratch = tempfile::tempdir()?;
@@ -155,10 +176,9 @@ fn check_local_window_and_clipboard_authority(
     let other_alias = format!("{alias}-other");
     let number = display.to_string();
     let hostname = gethostname::gethostname();
-    let hostnames: &[&[u8]] = if alias.is_empty() {
-        &[hostname.as_bytes()]
-    } else {
-        &[alias.as_bytes(), other_alias.as_bytes()]
+    let hostnames: &[&[u8]] = match authority_hosts {
+        AuthorityHosts::Machine => &[hostname.as_bytes()],
+        AuthorityHosts::Aliases => &[alias.as_bytes(), other_alias.as_bytes()],
     };
     let mut entries = Vec::new();
     for &hostname in hostnames {
@@ -198,7 +218,7 @@ fn check_local_window_and_clipboard_authority(
         )
         .is_err()
     );
-    if !alias.is_empty() {
+    if matches!(authority_hosts, AuthorityHosts::Aliases) {
         assert!(
             connect_window(
                 &selector,
@@ -217,10 +237,14 @@ fn check_local_window_and_clipboard_authority(
             hostname,
         )
     };
+    let matching_hostname = match authority_hosts {
+        AuthorityHosts::Machine => cleared_hostname,
+        AuthorityHosts::Aliases => Some(OsStr::new(&alias)),
+    };
     let window = attach(None)?;
-    let equivalent = attach(Some(OsStr::new(&alias)))?;
+    let equivalent = attach(matching_hostname)?;
     let different = attach(Some(OsStr::new(&other_alias)))?;
-    let reader = attach(Some(OsStr::new(&alias)))?;
+    let reader = attach(matching_hostname)?;
     fs::rename(&authority, &saved_authority)?;
     let clipboard = Inner::new(reader.clipboard_endpoint, &reader.authority)?;
     let owner = Clipboard::new(
@@ -236,19 +260,27 @@ fn check_local_window_and_clipboard_authority(
         equivalent.screen,
     )?;
     assert!(Arc::ptr_eq(&owner.inner, &shared.inner));
-    let error = Clipboard::new(
+    let different_clipboard = Clipboard::new(
         different.clipboard_endpoint,
         &different.authority,
         &different.connection,
         different.screen,
-    )
-    .err()
-    .expect("a different authority hostname must not share the clipboard");
-    assert!(
-        error
-            .to_string()
-            .contains("already attached to another X11 display")
     );
+    match authority_hosts {
+        AuthorityHosts::Machine => {
+            assert!(Arc::ptr_eq(&owner.inner, &different_clipboard?.inner));
+        }
+        AuthorityHosts::Aliases => {
+            let error = different_clipboard.err().expect(
+                "a different fallback used for authentication must not share the clipboard",
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains("already attached to another X11 display")
+            );
+        }
+    }
     shared.set_text(
         "launcher authority".into(),
         ClipboardKind::Clipboard,

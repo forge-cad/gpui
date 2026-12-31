@@ -5,11 +5,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::{AuthorityRecord, XDM_AUTH, lookup_local_record, wrap_xdm_authority, xdmcp_wrap};
+use super::{AuthoritySelection, XDM_AUTH, lookup_local_record, wrap_xdm_authority, xdmcp_wrap};
 
 pub(in crate::linux::x11) enum LocalAuthority {
     Process(Option<OsString>),
-    Explicit(Option<AuthorityRecord>),
+    Explicit(Option<AuthoritySelection>),
 }
 
 impl LocalAuthority {
@@ -17,16 +17,16 @@ impl LocalAuthority {
         display: u16,
         path: Option<&Path>,
         hostname_override: Option<&OsStr>,
-    ) -> io::Result<(Self, Option<OsString>)> {
+    ) -> io::Result<Self> {
         if path.is_some_and(|path| path.as_os_str().is_empty()) {
-            return Ok((Self::Explicit(None), None));
+            return Ok(Self::Explicit(None));
         }
 
         let fallback_hostname = hostname_override
             .map(OsStr::to_os_string)
             .or_else(|| env::var_os("XAUTHLOCALHOSTNAME"))
             .filter(|hostname| !hostname.is_empty());
-        let authority = match path {
+        Ok(match path {
             Some(path) => Self::Explicit(lookup_local_record(
                 display,
                 Some(path),
@@ -40,23 +40,23 @@ impl LocalAuthority {
                 });
                 Self::Explicit(record)
             }
-            None => Self::Process(fallback_hostname.clone()),
-        };
-        Ok((authority, fallback_hostname))
+            None => Self::Process(fallback_hostname),
+        })
     }
 
-    pub(in crate::linux::x11) fn for_connection(&self, display: u16) -> Option<AuthorityRecord> {
-        let (protocol, data) = match self {
+    pub(in crate::linux::x11) fn for_connection(&self, display: u16) -> Option<AuthoritySelection> {
+        let ((protocol, data), used_fallback) = match self {
             Self::Process(fallback_hostname) => {
-                lookup_local_record(display, None, fallback_hostname.as_deref()).ok()??
+                lookup_local_record(display, None, fallback_hostname.as_deref()).ok()?
             }
-            Self::Explicit(record) => record.clone()?,
+            Self::Explicit(selection) => selection.clone(),
+        }?;
+        let data = if protocol == XDM_AUTH {
+            wrap_xdm_authority(xdmcp_wrap()?, &data)?.to_vec()
+        } else {
+            data
         };
-        if protocol == XDM_AUTH {
-            let credential = wrap_xdm_authority(xdmcp_wrap()?, &data)?;
-            return Some((protocol, credential.to_vec()));
-        }
-        Some((protocol, data))
+        Some(((protocol, data), used_fallback))
     }
 }
 

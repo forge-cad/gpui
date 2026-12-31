@@ -59,6 +59,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
+- gpui_platform_linux: Ignore unused X11 authority hostname fallbacks when sharing a clipboard on the same display.
 - gpui_platform_linux: Let local X11 servers decide whether to accept connections when the explicitly selected authority file is missing.
 - gpui_platform_linux: Recheck guarded Wayland opens before submitting their first buffer, including after rendering retries.
 - gpui: Return native window mapping errors to the caller and check guarded opens before showing a window on macOS and Windows.
