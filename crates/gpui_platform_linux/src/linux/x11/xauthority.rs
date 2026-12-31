@@ -243,7 +243,7 @@ mod tests {
         let missing = directory.path().join("missing-authority");
         assert!(matches!(
             LocalAuthority::resolve(42, Some(&missing), None)?,
-            LocalAuthority::Explicit(None)
+            (LocalAuthority::Explicit(None), _)
         ));
         assert!(matches!(
             LocalAuthority::resolve(42, Some(directory.path()), None),
@@ -273,20 +273,21 @@ mod tests {
         drop(file);
         assert_eq!(
             LocalAuthority::resolve(42, Some(&authority), Some(OsStr::from_bytes(&alias)))?
+                .0
                 .for_connection(42),
             Some((MIT_COOKIE, vec![3; 16])),
         );
         assert!(lookup_file_authority(&authority, &alias, b"13", &[MIT_COOKIE])?.is_none());
         assert!(
             LocalAuthority::resolve(42, Some(&authority), Some(OsStr::new("")))?
+                .0
                 .for_connection(42)
                 .is_none()
         );
-        assert!(
-            LocalAuthority::resolve(42, Some(Path::new("")), Some(OsStr::from_bytes(&alias)))?
-                .for_connection(42)
-                .is_none()
-        );
+        assert!(matches!(
+            LocalAuthority::resolve(42, Some(Path::new("")), Some(OsStr::from_bytes(&alias)))?,
+            (LocalAuthority::Explicit(None), None)
+        ));
         Ok(())
     }
 }

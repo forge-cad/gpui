@@ -19,6 +19,7 @@ pub(super) enum ClipboardEndpoint {
         display: u16,
         screen: usize,
         authority_path: Option<PathBuf>,
+        /// The effective fallback hostname selected for this attachment.
         authority_hostname: Option<OsString>,
     },
     Tcp {

@@ -238,7 +238,9 @@ pub struct GraphicalEnvironment {
     /// socket opener. An empty path disables lookup for those connections and is passed to children
     /// as an empty value. `None` uses the process's authority selection.
     pub x11_authority_file: Option<std::path::PathBuf>,
-    /// `XAUTHLOCALHOSTNAME`: fallback hostname for local X11 authority lookup and child processes.
+    /// `XAUTHLOCALHOSTNAME`: fallback hostname for local Unix X11 connections made with
+    /// [`App::request_windowing_with_x11_socket_opener`] and an override for child processes.
+    /// Ordinary X11 attachments and TCP connections use libxcb's process settings.
     /// `None` inherits the process's setting, including when an authority file is selected.
     /// An empty value disables the fallback and removes the variable from child processes.
     pub x11_authority_hostname: Option<OsString>,

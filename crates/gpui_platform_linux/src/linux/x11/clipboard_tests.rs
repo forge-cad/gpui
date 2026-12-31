@@ -61,20 +61,52 @@ fn local_window_connects_when_the_selected_authority_is_missing() -> anyhow::Res
 #[test]
 #[ignore = "requires Xvfb"]
 fn local_window_and_clipboard_use_the_selected_authority() -> anyhow::Result<()> {
-    check_local_window_and_clipboard_authority(|display| format!("unix/:{display}"))
+    run_clipboard_authority_scenario(
+        "local_window_and_clipboard_use_the_selected_authority",
+        |display| format!("unix/:{display}"),
+    )
 }
 
 #[test]
 #[ignore = "requires Xvfb and Linux Unix socket diagnostics"]
 fn abstract_window_and_clipboard_use_the_selected_authority() -> anyhow::Result<()> {
-    check_local_window_and_clipboard_authority(|display| format!(":{display}"))
+    run_clipboard_authority_scenario(
+        "abstract_window_and_clipboard_use_the_selected_authority",
+        |display| format!(":{display}"),
+    )
+}
+
+fn run_clipboard_authority_scenario(
+    name: &str,
+    selector: impl FnOnce(u16) -> String,
+) -> anyhow::Result<()> {
+    const CASE: &str = "GPUI_TEST_X11_CLIPBOARD_AUTHORITY_CASE";
+    if env::var(CASE).as_deref() == Ok(name) {
+        return check_local_window_and_clipboard_authority(selector);
+    }
+
+    let test_name = format!("linux::x11::clipboard::tests::{name}");
+    let alias = format!(
+        "{}-gpui-clipboard",
+        gethostname::gethostname().to_string_lossy()
+    );
+    let status = smol::block_on(
+        Command::new(env::current_exe()?)
+            .args(["--exact", &test_name, "--ignored", "--nocapture"])
+            .env(CASE, name)
+            .env("XAUTHLOCALHOSTNAME", alias)
+            .status(),
+    )?;
+    assert!(
+        status.success(),
+        "X11 clipboard scenario {name} exited with {status}"
+    );
+    Ok(())
 }
 
 fn check_local_window_and_clipboard_authority(
     selector: impl FnOnce(u16) -> String,
 ) -> anyhow::Result<()> {
-    const HOST_ALIAS: &str = "gpui-test-xauthority-host";
-
     let _test = CLIPBOARD_TEST.lock();
     let scratch = tempfile::tempdir()?;
     let authority = scratch.path().join("launcher-authority");
@@ -98,17 +130,23 @@ fn check_local_window_and_clipboard_authority(
             "tcp",
         ],
     )?;
-    let mut entry = 256_u16.to_be_bytes().to_vec(); // FamilyLocal
-    for field in [
-        HOST_ALIAS.as_bytes(),
-        display.to_string().as_bytes(),
-        b"MIT-MAGIC-COOKIE-1",
-        &[0x61; 16],
-    ] {
-        entry.extend(u16::try_from(field.len())?.to_be_bytes());
-        entry.extend(field);
+    let alias = env::var("XAUTHLOCALHOSTNAME")?;
+    let other_alias = format!("{alias}-other");
+    let number = display.to_string();
+    let mut entries = Vec::new();
+    for hostname in [&alias, &other_alias] {
+        entries.extend(256_u16.to_be_bytes()); // FamilyLocal
+        for field in [
+            hostname.as_bytes(),
+            number.as_bytes(),
+            b"MIT-MAGIC-COOKIE-1",
+            &[0x61; 16],
+        ] {
+            entries.extend(u16::try_from(field.len())?.to_be_bytes());
+            entries.extend(field);
+        }
     }
-    fs::write(&authority, entry)?;
+    fs::write(&authority, entries)?;
     let socket = socket_path(display);
     let opener: X11SocketOpener = Arc::new(move || UnixStream::connect(&socket));
 
@@ -142,14 +180,18 @@ fn check_local_window_and_clipboard_authority(
         )
         .is_err()
     );
-    let hostname = Some(OsStr::new(HOST_ALIAS));
-    let window = connect_window(
-        &selector,
-        Some(Arc::clone(&opener)),
-        Some(&authority),
-        hostname,
-    )?;
-    let reader = connect_window(&selector, Some(opener), Some(&authority), hostname)?;
+    let attach = |hostname| {
+        connect_window(
+            &selector,
+            Some(Arc::clone(&opener)),
+            Some(&authority),
+            hostname,
+        )
+    };
+    let window = attach(None)?;
+    let equivalent = attach(Some(OsStr::new(&alias)))?;
+    let different = attach(Some(OsStr::new(&other_alias)))?;
+    let reader = attach(Some(OsStr::new(&alias)))?;
     fs::rename(&authority, &saved_authority)?;
     let clipboard = Inner::new(reader.clipboard_endpoint, &reader.authority)?;
     let owner = Clipboard::new(
@@ -158,7 +200,27 @@ fn check_local_window_and_clipboard_authority(
         &window.connection,
         window.screen,
     )?;
-    owner.set_text(
+    let shared = Clipboard::new(
+        equivalent.clipboard_endpoint,
+        &equivalent.authority,
+        &equivalent.connection,
+        equivalent.screen,
+    )?;
+    assert!(Arc::ptr_eq(&owner.inner, &shared.inner));
+    let error = Clipboard::new(
+        different.clipboard_endpoint,
+        &different.authority,
+        &different.connection,
+        different.screen,
+    )
+    .err()
+    .expect("a different authority hostname must not share the clipboard");
+    assert!(
+        error
+            .to_string()
+            .contains("already attached to another X11 display")
+    );
+    shared.set_text(
         "launcher authority".into(),
         ClipboardKind::Clipboard,
         WaitConfig::None,
@@ -170,6 +232,7 @@ fn check_local_window_and_clipboard_authority(
             .bytes,
         b"launcher authority"
     );
+    drop(shared);
     drop(owner);
     wait_for_clipboard_handovers();
     Ok(())
@@ -208,7 +271,7 @@ fn windows_and_clipboard_use_the_same_transport() -> anyhow::Result<()> {
                 authority_path: None,
                 authority_hostname: None,
             },
-            &LocalAuthority::Process,
+            &LocalAuthority::Process(None),
         )?;
         let selection = ClipboardKind::Clipboard;
         clipboard.write(
@@ -298,7 +361,7 @@ fn clipboard_reads_survive_abstract_listener_replacement() -> anyhow::Result<()>
             authority_path: None,
             authority_hostname: None,
         },
-        &LocalAuthority::Process,
+        &LocalAuthority::Process(None),
         &window,
         screen,
     )?;

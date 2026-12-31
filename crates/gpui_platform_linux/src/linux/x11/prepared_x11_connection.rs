@@ -59,7 +59,7 @@ pub(super) fn connect_window(
             connection,
             screen,
             clipboard_endpoint: ClipboardEndpoint::DisplayName(selector.to_owned()),
-            authority: LocalAuthority::Process,
+            authority: LocalAuthority::Process(None),
         });
     };
     ensure!(
@@ -109,7 +109,7 @@ pub(super) fn connect_window(
         display,
         screen,
     };
-    let authority = LocalAuthority::Process;
+    let authority = LocalAuthority::Process(None);
     let (connection, screen) = endpoint.connect(&authority)?;
     ensure!(
         tcp_peer(&connection)? == address,
@@ -135,8 +135,9 @@ fn attach_unix(
     authority_path: Option<&Path>,
     authority_hostname: Option<&OsStr>,
 ) -> anyhow::Result<PreparedX11Connection> {
-    let authority = LocalAuthority::resolve(display, authority_path, authority_hostname)
-        .context("failed to read the selected X11 authority file")?;
+    let (authority, effective_hostname) =
+        LocalAuthority::resolve(display, authority_path, authority_hostname)
+            .context("failed to read the selected X11 authority file")?;
     let connection = connect_unix(stream, display, screen, &authority)?;
     Ok(PreparedX11Connection {
         connection,
@@ -146,7 +147,7 @@ fn attach_unix(
             display,
             screen,
             authority_path: authority_path.map(Path::to_path_buf),
-            authority_hostname: authority_hostname.map(OsStr::to_os_string),
+            authority_hostname: effective_hostname,
         },
         authority,
     })
