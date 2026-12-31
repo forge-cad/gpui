@@ -1,0 +1,153 @@
+use std::{os::unix::net::UnixStream, sync::mpsc, thread};
+
+use super::*;
+
+#[test]
+fn x11_authority_lookup_keeps_the_event_loop_responsive() {
+    run_scenario(
+        "x11::x11_authority_lookup_keeps_the_event_loop_responsive",
+        WindowingModes::HEADLESS | WindowingModes::X11,
+        |cx| {
+            Box::pin(async move {
+                let directory = tempfile::tempdir().unwrap();
+                let authority = directory.path().join("missing-authority");
+                let environment = GraphicalEnvironment {
+                    x11_display: Some("unix/:42".into()),
+                    x11_authority_file: Some(authority.clone()),
+                    ..Default::default()
+                };
+                let foreground = thread::current().id();
+                let (entered, lookup_started) = oneshot::channel();
+                let (release_lookup, release) = mpsc::channel();
+                crate::linux::x11::on_authority_open(authority, move || {
+                    let on_foreground = thread::current().id() == foreground;
+                    entered.send(on_foreground).unwrap();
+                    if !on_foreground {
+                        // Bound the wait so a synchronous wait on the worker fails the test.
+                        release.recv_timeout(Duration::from_secs(10)).ok();
+                    }
+                });
+
+                let attach = || {
+                    cx.update(|app| {
+                        app.request_windowing_with_x11_socket_opener(
+                            environment.clone(),
+                            Arc::new(|| UnixStream::pair().map(|(stream, _)| stream)),
+                        )
+                    })
+                };
+                let first = attach();
+                assert!(
+                    !lookup_started.await.unwrap(),
+                    "the authority file was opened on the event-loop thread"
+                );
+                assert_eq!(cx.update(|app| app.compositor_name()), "headless");
+                assert_error_contains(attach().await, "transition is already in progress");
+                release_lookup.send(()).unwrap();
+
+                assert_error_contains(
+                    first.await,
+                    "failed to read the selected X11 authority file",
+                );
+                assert_error_contains(
+                    attach().await,
+                    "failed to read the selected X11 authority file",
+                );
+                assert_eq!(cx.update(|app| app.compositor_name()), "headless");
+            })
+        },
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Xvfb"]
+fn open_with_system_uses_x11_authority() {
+    use crate::linux::x11::xvfb::Xvfb;
+    use std::{fs, os::unix::fs::PermissionsExt as _};
+
+    const NAME: &str = "x11::open_with_system_uses_x11_authority";
+    const DIRECTORY: &str = "GPUI_TEST_X11_LAUNCH_DIRECTORY";
+    const CASE: &str = "GPUI_TEST_X11_AUTHORITY_CASE";
+    const DISPLAY: &str = "GPUI_TEST_X11_DISPLAY_NUMBER";
+    const MODES: WindowingModes = WindowingModes::HEADLESS.union(WindowingModes::X11);
+
+    fn launch(cx: &mut AsyncApp) -> futures::future::LocalBoxFuture<'_, ()> {
+        Box::pin(async move {
+            let directory = PathBuf::from(env::var_os(DIRECTORY).unwrap());
+            let authority = match env::var(CASE).unwrap().as_str() {
+                "explicit" => Some(directory.join("override")),
+                "empty" => Some(PathBuf::new()),
+                "inherited" => None,
+                case => panic!("unexpected authority case {case}"),
+            };
+            let expected = authority
+                .as_deref()
+                .map_or_else(|| directory.join("inherited"), Path::to_owned);
+            let display = env::var(DISPLAY).unwrap();
+            let selector = format!("unix/:{display}");
+            let environment = GraphicalEnvironment {
+                x11_display: Some(selector.clone().into()),
+                x11_authority_file: authority,
+                ..Default::default()
+            };
+            let attach = cx.update(|app| {
+                app.request_windowing_with_x11_socket_opener(
+                    environment,
+                    Arc::new(move || UnixStream::connect(format!("/tmp/.X11-unix/X{display}"))),
+                )
+            });
+            attach.await.unwrap();
+
+            let result = directory.join("launch-result");
+            cx.update(|app| app.open_with_system(&result));
+            for _ in 0..500 {
+                match smol::fs::read_to_string(&result).await {
+                    Ok(output) => {
+                        assert_eq!(output, format!("{selector}\n{}\n", expected.display()));
+                        return;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(20))
+                            .await;
+                    }
+                    Err(error) => panic!("read launch result: {error}"),
+                }
+            }
+            panic!("xdg-open did not record its environment");
+        })
+    }
+
+    if env::var(SCENARIO_ENV).as_deref() == Ok(NAME) {
+        run_scenario(NAME, MODES, launch);
+        return;
+    }
+
+    for case in ["explicit", "empty", "inherited"] {
+        let directory = tempfile::tempdir().unwrap();
+        let (_server, display) = Xvfb::start("800x600x24").unwrap();
+        let launcher = directory.path().join("xdg-open");
+        fs::write(
+            &launcher,
+            "#!/bin/sh\nprintf '%s\\n%s\\n' \"$DISPLAY\" \"${XAUTHORITY-unset}\" > \"$1.tmp\"\nmv \"$1.tmp\" \"$1\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(directory.path().join("override"), []).unwrap();
+        let path = env::join_paths(
+            [directory.path().to_owned()]
+                .into_iter()
+                .chain(env::split_paths(&env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        run_scenario_with_command(NAME, MODES, launch, |command| {
+            command
+                .env(DIRECTORY, directory.path())
+                .env(CASE, case)
+                .env(DISPLAY, display.to_string())
+                .env("PATH", path)
+                .env("XAUTHORITY", directory.path().join("inherited"));
+        });
+    }
+}

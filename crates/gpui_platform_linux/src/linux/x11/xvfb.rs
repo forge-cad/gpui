@@ -6,10 +6,10 @@ use smol::{
     process::{Child, Command, Stdio},
 };
 
-pub(super) struct Xvfb(Child);
+pub(in crate::linux) struct Xvfb(Child);
 
 impl Xvfb {
-    pub(super) fn start(screen: &str) -> anyhow::Result<(Self, u16)> {
+    pub(in crate::linux) fn start(screen: &str) -> anyhow::Result<(Self, u16)> {
         Self::start_with_args(screen, &["-ac", "-nolisten", "tcp"])
     }
 

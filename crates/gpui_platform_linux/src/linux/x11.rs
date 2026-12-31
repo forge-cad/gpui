@@ -9,6 +9,7 @@ mod clipboard_requestor;
 mod deadline_stream;
 mod display;
 mod event;
+mod prepared_x11_connection;
 mod relaunch_probe;
 #[cfg(target_os = "linux")]
 mod socket_diag;
@@ -22,9 +23,13 @@ mod window_tests;
 mod xauthority;
 mod xim_handler;
 #[cfg(all(test, target_os = "linux"))]
-mod xvfb;
+pub(in crate::linux) mod xvfb;
+
+#[cfg(test)]
+pub(in crate::linux) use self::xauthority::on_authority_open;
 
 pub use self::automatic_transport::{probe_automatic_x11_endpoint, probe_automatic_x11_transport};
+pub(crate) use self::prepared_x11_connection::PreparedX11Connection;
 pub use self::relaunch_probe::probe_x11_relaunch_endpoint;
 pub use self::tcp_transport::probe_named_x11_peer;
 #[cfg(target_os = "linux")]

@@ -41,6 +41,11 @@ use gpui::{
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use gpui::{Pixels, Point, px};
 
+#[cfg(feature = "x11")]
+mod x11_startup;
+#[cfg(feature = "x11")]
+use self::x11_startup::X11Startup;
+
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) const SCROLL_LINES: f32 = 3.0;
 
@@ -314,7 +319,7 @@ struct StartupEnvironment {
     #[cfg(feature = "wayland")]
     wayland_socket: Option<std::os::unix::net::UnixStream>,
     #[cfg(feature = "x11")]
-    x11_socket_opener: Option<gpui::X11SocketOpener>,
+    x11: X11Startup,
 }
 
 impl LinuxPlatform {
@@ -326,7 +331,7 @@ impl LinuxPlatform {
             #[cfg(feature = "wayland")]
             wayland_socket: crate::linux::take_wayland_socket_from_environment(),
             #[cfg(feature = "x11")]
-            x11_socket_opener: None,
+            x11: X11Startup::Process,
         };
         let event_loop = EventLoop::try_new().expect("failed to create Linux event loop");
         let (common, main_receiver, power_receiver) = LinuxCommon::new(event_loop.get_signal());
@@ -394,7 +399,7 @@ impl LinuxPlatform {
 
     /// Connects to the display server `backend` in `environment`.
     ///
-    /// `startup` is only given for the connection made when the platform is created.
+    /// `startup` carries any connection inputs supplied at startup or with the switch request.
     #[cfg_attr(
         not(any(feature = "wayland", feature = "x11")),
         allow(
@@ -432,7 +437,7 @@ impl LinuxPlatform {
                 loop_handle,
                 common,
                 environment,
-                startup.x11_socket_opener,
+                startup.x11.connect(environment)?,
             )?)),
         }
     }
@@ -479,6 +484,12 @@ impl LinuxPlatform {
             let Some((mode, startup)) = pending.as_mut() else {
                 return;
             };
+            #[cfg(feature = "x11")]
+            if let WindowingRequest::Windowed(environment) = mode
+                && !startup.x11.ready_to_attach(self, environment)
+            {
+                return;
+            }
             (mode.clone(), std::mem::take(startup))
         };
         // `request_mode` rejects open windows, but one can be opened before this runs.
@@ -715,7 +726,7 @@ impl Platform for LinuxPlatform {
                 wayland_socket: Some(socket),
                 activation_token: None,
                 #[cfg(feature = "x11")]
-                x11_socket_opener: None,
+                x11: X11Startup::Process,
             },
         )
     }
@@ -735,7 +746,7 @@ impl Platform for LinuxPlatform {
         self.request_mode(
             WindowingRequest::Windowed(environment),
             StartupEnvironment {
-                x11_socket_opener: Some(opener),
+                x11: X11Startup::SocketOpener(opener),
                 #[cfg(feature = "wayland")]
                 activation_token: None,
                 #[cfg(feature = "wayland")]
@@ -2110,6 +2121,9 @@ mod tests {
 
 #[cfg(test)]
 mod display_mode_tests {
+    #[cfg(feature = "x11")]
+    mod x11;
+
     use std::{cell::Cell, process::Command};
 
     #[cfg(feature = "wayland")]
@@ -2247,6 +2261,15 @@ mod display_mode_tests {
     /// Runs `scenario` on a headless platform in a child process, where `WAYLAND_DISPLAY` names a
     /// socket that doesn't exist.
     fn run_scenario(name: &str, modes: WindowingModes, scenario: Scenario) {
+        run_scenario_with_command(name, modes, scenario, |_| {});
+    }
+
+    fn run_scenario_with_command(
+        name: &str,
+        modes: WindowingModes,
+        scenario: Scenario,
+        configure: impl FnOnce(&mut Command),
+    ) {
         if std::env::var(SCENARIO_ENV).as_deref() == Ok(name) {
             let platform = Rc::new(LinuxPlatform::new(modes));
             platform.set_initial_windowing(WindowingRequest::Headless);
@@ -2273,15 +2296,18 @@ mod display_mode_tests {
             .split_once("::")
             .map_or(module_path!(), |(_, module)| module);
         let test_name = format!("{module}::{name}");
+        let mut command = Command::new(std::env::current_exe().expect("current test executable"));
+        command
+            .args(["--exact", &test_name, "--nocapture", "--include-ignored"])
+            .env(SCENARIO_ENV, name)
+            .env("WAYLAND_DISPLAY", MISSING_WAYLAND_DISPLAY)
+            .env_remove("DISPLAY");
+        configure(&mut command);
         #[allow(
             clippy::disallowed_methods,
             reason = "the test thread has nothing else to do while the child runs"
         )]
-        let output = Command::new(std::env::current_exe().expect("current test executable"))
-            .args(["--exact", &test_name, "--nocapture"])
-            .env(SCENARIO_ENV, name)
-            .env("WAYLAND_DISPLAY", MISSING_WAYLAND_DISPLAY)
-            .env_remove("DISPLAY")
+        let output = command
             .output()
             .expect("run the scenario in a child process");
         let stdout = String::from_utf8_lossy(&output.stdout);
