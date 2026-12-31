@@ -71,15 +71,25 @@ fn open_with_system_uses_x11_authority() {
     const CASE: &str = "GPUI_TEST_X11_AUTHORITY_CASE";
     const DISPLAY: &str = "GPUI_TEST_X11_DISPLAY_NUMBER";
     const HOSTNAME: &str = "launcher-host";
+    const FAMILY_LOCAL: u16 = 256;
+    const FAMILY_WILD: u16 = u16::MAX;
     const MODES: WindowingModes = WindowingModes::HEADLESS.union(WindowingModes::X11);
 
     fn launch(cx: &mut AsyncApp) -> futures::future::LocalBoxFuture<'_, ()> {
         Box::pin(async move {
             let directory = PathBuf::from(env::var_os(DIRECTORY).unwrap());
-            let (authority, hostname, expected_hostname) = match env::var(CASE).unwrap().as_str() {
+            let case = env::var(CASE).unwrap();
+            let inherited_hostname = env::var("XAUTHLOCALHOSTNAME").unwrap();
+            let (authority, hostname, expected_hostname) = match case.as_str() {
+                "file-only" => (
+                    Some(directory.join("override")),
+                    None,
+                    inherited_hostname.as_str(),
+                ),
                 "explicit" => (Some(directory.join("override")), Some(HOSTNAME), HOSTNAME),
-                "empty" => (Some(PathBuf::new()), None, "unset"),
-                "inherited" => (None, None, "inherited-host"),
+                "empty" => (Some(PathBuf::new()), None, inherited_hostname.as_str()),
+                "clear-hostname" => (Some(directory.join("override")), Some(""), "unset"),
+                "inherited" => (None, None, inherited_hostname.as_str()),
                 "hostname-only" => (None, Some(HOSTNAME), HOSTNAME),
                 case => panic!("unexpected authority case {case}"),
             };
@@ -94,13 +104,21 @@ fn open_with_system_uses_x11_authority() {
                 x11_authority_hostname: hostname.map(Into::into),
                 ..Default::default()
             };
-            let attach = cx.update(|app| {
-                app.request_windowing_with_x11_socket_opener(
-                    environment,
-                    Arc::new(move || UnixStream::connect(format!("/tmp/.X11-unix/X{display}"))),
-                )
-            });
-            attach.await.unwrap();
+            let attach = |environment| {
+                let socket = format!("/tmp/.X11-unix/X{display}");
+                cx.update(|app| {
+                    app.request_windowing_with_x11_socket_opener(
+                        environment,
+                        Arc::new(move || UnixStream::connect(&socket)),
+                    )
+                })
+            };
+            if case == "file-only" {
+                let mut cleared = environment.clone();
+                cleared.x11_authority_hostname = Some("".into());
+                assert_error_contains(attach(cleared).await, "XCB connection failed");
+            }
+            attach(environment).await.unwrap();
 
             let result = directory.join("launch-result");
             cx.update(|app| app.open_with_system(&result));
@@ -130,9 +148,53 @@ fn open_with_system_uses_x11_authority() {
         return;
     }
 
-    for case in ["explicit", "empty", "inherited", "hostname-only"] {
+    fn write_authority(path: &Path, family: u16, hostname: &[u8], display: &[u8]) {
+        let mut record = family.to_be_bytes().to_vec();
+        for field in [hostname, display, b"MIT-MAGIC-COOKIE-1", &[0x61; 16]] {
+            record.extend(u16::try_from(field.len()).unwrap().to_be_bytes());
+            record.extend_from_slice(field);
+        }
+        fs::write(path, record).unwrap();
+    }
+
+    let inherited_hostname = format!(
+        "{}-gpui-inherited",
+        gethostname::gethostname().to_string_lossy()
+    );
+    for case in [
+        "file-only",
+        "explicit",
+        "empty",
+        "clear-hostname",
+        "inherited",
+        "hostname-only",
+    ] {
         let directory = tempfile::tempdir().unwrap();
-        let (_server, display) = Xvfb::start("800x600x24").unwrap();
+        let authority = directory.path().join("override");
+        let (_server, display) = if case == "file-only" {
+            let server_authority = directory.path().join("server-authority");
+            write_authority(&server_authority, FAMILY_WILD, b"", b"");
+            let (server, display) = Xvfb::start_with_args(
+                "800x600x24",
+                &[
+                    "-auth",
+                    server_authority.to_str().unwrap(),
+                    "-nolisten",
+                    "tcp",
+                ],
+            )
+            .unwrap();
+            write_authority(
+                &authority,
+                FAMILY_LOCAL,
+                inherited_hostname.as_bytes(),
+                display.to_string().as_bytes(),
+            );
+            (server, display)
+        } else {
+            fs::write(authority, []).unwrap();
+            Xvfb::start("800x600x24").unwrap()
+        };
         let launcher = directory.path().join("xdg-open");
         fs::write(
             &launcher,
@@ -140,7 +202,6 @@ fn open_with_system_uses_x11_authority() {
         )
         .unwrap();
         fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::write(directory.path().join("override"), []).unwrap();
         let path = env::join_paths(
             [directory.path().to_owned()]
                 .into_iter()
@@ -153,7 +214,7 @@ fn open_with_system_uses_x11_authority() {
                 .env(CASE, case)
                 .env(DISPLAY, display.to_string())
                 .env("PATH", path)
-                .env("XAUTHLOCALHOSTNAME", "inherited-host")
+                .env("XAUTHLOCALHOSTNAME", &inherited_hostname)
                 .env("XAUTHORITY", directory.path().join("inherited"));
         });
     }

@@ -16,7 +16,17 @@ impl LocalAuthority {
         match (path, fallback_hostname) {
             (None, None) => Ok(Self::Process),
             (Some(path), _) if path.as_os_str().is_empty() => Ok(Self::Explicit(None)),
-            _ => lookup_local_record(display, path, fallback_hostname).map(Self::Explicit),
+            _ => {
+                let inherited_hostname;
+                let fallback_hostname = match fallback_hostname {
+                    Some(hostname) => (!hostname.is_empty()).then_some(hostname),
+                    None => {
+                        inherited_hostname = env::var_os("XAUTHLOCALHOSTNAME");
+                        inherited_hostname.as_deref()
+                    }
+                };
+                lookup_local_record(display, path, fallback_hostname).map(Self::Explicit)
+            }
         }
     }
 

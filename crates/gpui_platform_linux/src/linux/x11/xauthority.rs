@@ -278,7 +278,7 @@ mod tests {
         );
         assert!(lookup_file_authority(&authority, &alias, b"13", &[MIT_COOKIE])?.is_none());
         assert!(
-            LocalAuthority::resolve(42, Some(&authority), None)?
+            LocalAuthority::resolve(42, Some(&authority), Some(OsStr::new("")))?
                 .for_connection(42)
                 .is_none()
         );

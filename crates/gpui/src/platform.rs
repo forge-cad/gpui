@@ -239,7 +239,8 @@ pub struct GraphicalEnvironment {
     /// as an empty value. `None` uses the process's authority selection.
     pub x11_authority_file: Option<std::path::PathBuf>,
     /// `XAUTHLOCALHOSTNAME`: fallback hostname for local X11 authority lookup and child processes.
-    /// When both authority settings are absent, local connections use the process's settings.
+    /// `None` inherits the process's setting, including when an authority file is selected.
+    /// An empty value disables the fallback and removes the variable from child processes.
     pub x11_authority_hostname: Option<OsString>,
     /// `XDG_RUNTIME_DIR`: the directory containing Wayland sockets.
     pub xdg_runtime_dir: Option<OsString>,
@@ -363,9 +364,11 @@ impl GraphicalEnvironment {
             command.env("XAUTHORITY", path);
         }
         if let Some(hostname) = &self.x11_authority_hostname {
-            command.env("XAUTHLOCALHOSTNAME", hostname);
-        } else if self.x11_authority_file.is_some() {
-            command.env_remove("XAUTHLOCALHOSTNAME");
+            if hostname.is_empty() {
+                command.env_remove("XAUTHLOCALHOSTNAME");
+            } else {
+                command.env("XAUTHLOCALHOSTNAME", hostname);
+            }
         }
     }
 

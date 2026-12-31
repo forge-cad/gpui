@@ -113,13 +113,35 @@ fn check_local_window_and_clipboard_authority(
     let opener: X11SocketOpener = Arc::new(move || UnixStream::connect(&socket));
 
     let selector = selector(display);
+    let cleared_hostname = Some(OsStr::new(""));
     let missing = scratch.path().join("missing-authority");
-    let error = connect_window(&selector, Some(Arc::clone(&opener)), Some(&missing), None)
-        .err()
-        .expect("the X server requires an authority cookie");
+    let error = connect_window(
+        &selector,
+        Some(Arc::clone(&opener)),
+        Some(&missing),
+        cleared_hostname,
+    )
+    .err()
+    .expect("the X server requires an authority cookie");
     assert!(format!("{error:#}").contains("XCB connection failed"));
-    assert!(connect_window(&selector, Some(Arc::clone(&opener)), Some(&wrong), None).is_err());
-    assert!(connect_window(&selector, Some(Arc::clone(&opener)), Some(&authority), None).is_err());
+    assert!(
+        connect_window(
+            &selector,
+            Some(Arc::clone(&opener)),
+            Some(&wrong),
+            cleared_hostname
+        )
+        .is_err()
+    );
+    assert!(
+        connect_window(
+            &selector,
+            Some(Arc::clone(&opener)),
+            Some(&authority),
+            cleared_hostname
+        )
+        .is_err()
+    );
     let hostname = Some(OsStr::new(HOST_ALIAS));
     let window = connect_window(
         &selector,
