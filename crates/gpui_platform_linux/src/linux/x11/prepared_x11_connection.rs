@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsStr,
     io,
     net::{SocketAddr, TcpStream},
     os::{fd::AsFd as _, unix::net::UnixStream},
@@ -36,8 +37,13 @@ impl PreparedX11Connection {
             .context("DISPLAY is not set")?
             .to_str()
             .context("DISPLAY is not valid UTF-8")?;
-        connect_window(display, opener, environment.x11_authority_file.as_deref())
-            .with_context(|| format!("failed to connect to X server {display:?}"))
+        connect_window(
+            display,
+            opener,
+            environment.x11_authority_file.as_deref(),
+            environment.x11_authority_hostname.as_deref(),
+        )
+        .with_context(|| format!("failed to connect to X server {display:?}"))
     }
 }
 
@@ -45,6 +51,7 @@ pub(super) fn connect_window(
     selector: &str,
     opener: Option<X11SocketOpener>,
     authority: Option<&Path>,
+    authority_hostname: Option<&OsStr>,
 ) -> anyhow::Result<PreparedX11Connection> {
     let Some(opener) = opener else {
         let (connection, screen) = connect_named(selector)?;
@@ -52,7 +59,7 @@ pub(super) fn connect_window(
             connection,
             screen,
             clipboard_endpoint: ClipboardEndpoint::DisplayName(selector.to_owned()),
-            authority: LocalAuthority::Process,
+            authority: LocalAuthority::Process(None),
         });
     };
     ensure!(
@@ -68,13 +75,27 @@ pub(super) fn connect_window(
 
     if parsed.protocol.as_deref() == Some("unix") {
         let endpoint = UnixEndpoint::Filesystem(opener);
-        return attach_unix(endpoint.open()?, endpoint, display, screen, authority);
+        return attach_unix(
+            endpoint.open()?,
+            endpoint,
+            display,
+            screen,
+            authority,
+            authority_hostname,
+        );
     }
 
     let stream = if parsed.protocol.is_none() && parsed.host.is_empty() {
         match resolve_automatic_transport(display, opener, None)? {
             AutomaticTransport::Unix(endpoint, stream) => {
-                return attach_unix(stream, endpoint, display, screen, authority);
+                return attach_unix(
+                    stream,
+                    endpoint,
+                    display,
+                    screen,
+                    authority,
+                    authority_hostname,
+                );
             }
             AutomaticTransport::Tcp(stream) => stream,
         }
@@ -88,7 +109,7 @@ pub(super) fn connect_window(
         display,
         screen,
     };
-    let authority = LocalAuthority::Process;
+    let authority = LocalAuthority::Process(None);
     let (connection, screen) = endpoint.connect(&authority)?;
     ensure!(
         tcp_peer(&connection)? == address,
@@ -112,10 +133,11 @@ fn attach_unix(
     display: u16,
     screen: usize,
     authority_path: Option<&Path>,
+    authority_hostname: Option<&OsStr>,
 ) -> anyhow::Result<PreparedX11Connection> {
-    let authority = LocalAuthority::resolve(display, authority_path)
+    let authority = LocalAuthority::resolve(display, authority_path, authority_hostname)
         .context("failed to read the selected X11 authority file")?;
-    let connection = connect_unix(stream, display, screen, &authority)?;
+    let (connection, used_fallback) = connect_unix(stream, display, screen, &authority)?;
     Ok(PreparedX11Connection {
         connection,
         screen,
@@ -124,6 +146,7 @@ fn attach_unix(
             display,
             screen,
             authority_path: authority_path.map(Path::to_path_buf),
+            authority_hostname: used_fallback,
         },
         authority,
     })

@@ -27,7 +27,9 @@ impl X11Startup {
                 if environment
                     .x11_authority_file
                     .as_ref()
-                    .is_some_and(|path| !path.as_os_str().is_empty())
+                    .map_or(environment.x11_authority_hostname.is_some(), |path| {
+                        !path.as_os_str().is_empty()
+                    })
                     && !platform.connection.borrow().has_windows() =>
             {
                 // Resolve the authority only after choosing a transport. An automatic selector

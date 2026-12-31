@@ -238,6 +238,13 @@ pub struct GraphicalEnvironment {
     /// socket opener. An empty path disables lookup for those connections and is passed to children
     /// as an empty value. `None` uses the process's authority selection.
     pub x11_authority_file: Option<std::path::PathBuf>,
+    /// `XAUTHLOCALHOSTNAME`: fallback hostname for local Unix X11 connections made with
+    /// [`App::request_windowing_with_x11_socket_opener`] and an override for child processes.
+    /// Ordinary X11 attachments and TCP connections use libxcb's process settings.
+    /// `None` inherits the process's setting, including when an authority file is selected.
+    /// An empty hostname disables the fallback. An explicit empty value removes the variable
+    /// from child processes.
+    pub x11_authority_hostname: Option<OsString>,
     /// `XDG_RUNTIME_DIR`: the directory containing Wayland sockets.
     pub xdg_runtime_dir: Option<OsString>,
     /// `XDG_CURRENT_DESKTOP`: the session's desktop environment, such as `ubuntu:GNOME`.
@@ -334,6 +341,7 @@ impl GraphicalEnvironment {
             wayland_display: std::env::var_os("WAYLAND_DISPLAY"),
             x11_display: std::env::var_os("DISPLAY"),
             x11_authority_file: None,
+            x11_authority_hostname: std::env::var_os("XAUTHLOCALHOSTNAME"),
             xdg_runtime_dir: std::env::var_os("XDG_RUNTIME_DIR"),
             current_desktop: std::env::var_os("XDG_CURRENT_DESKTOP"),
             activation_token: None,
@@ -342,7 +350,7 @@ impl GraphicalEnvironment {
 
     /// Sets this environment's display variables on `command`, and removes the ones it doesn't
     /// set, so the program connects to this graphical session rather than the one this process
-    /// started in. Sets `XAUTHORITY` only when `x11_authority_file` is explicit, and leaves
+    /// started in. Applies the explicit X11 authority settings when provided and leaves
     /// `XDG_ACTIVATION_TOKEN` alone.
     pub fn apply_to(&self, command: &mut std::process::Command) {
         for (name, value) in [
@@ -357,6 +365,13 @@ impl GraphicalEnvironment {
         }
         if let Some(path) = &self.x11_authority_file {
             command.env("XAUTHORITY", path);
+        }
+        if let Some(hostname) = &self.x11_authority_hostname {
+            if hostname.is_empty() {
+                command.env_remove("XAUTHLOCALHOSTNAME");
+            } else {
+                command.env("XAUTHLOCALHOSTNAME", hostname);
+            }
         }
     }
 

@@ -1,5 +1,5 @@
 use std::{
-    ffi::{CString, c_char, c_int, c_void},
+    ffi::{CString, OsString, c_char, c_int, c_void},
     net::SocketAddr,
     os::{fd::IntoRawFd as _, unix::net::UnixStream},
     path::PathBuf,
@@ -19,6 +19,8 @@ pub(super) enum ClipboardEndpoint {
         display: u16,
         screen: usize,
         authority_path: Option<PathBuf>,
+        /// The fallback hostname that supplied this attachment's credentials.
+        authority_hostname: Option<OsString>,
     },
     Tcp {
         address: SocketAddr,
@@ -48,7 +50,7 @@ impl ClipboardEndpoint {
                 screen,
                 ..
             } => {
-                let connection = connect_unix(endpoint.open()?, *display, *screen, authority)?;
+                let (connection, _) = connect_unix(endpoint.open()?, *display, *screen, authority)?;
                 Ok((connection, *screen))
             }
             Self::Tcp {
@@ -68,18 +70,21 @@ impl ClipboardEndpoint {
                     display,
                     screen,
                     authority_path,
+                    authority_hostname,
                 },
                 Self::Unix {
                     endpoint: right,
                     display: other_display,
                     screen: other_screen,
                     authority_path: other_authority_path,
+                    authority_hostname: other_authority_hostname,
                 },
             ) => {
                 left.matches(right)
                     && display == other_display
                     && screen == other_screen
                     && authority_path == other_authority_path
+                    && authority_hostname == other_authority_hostname
             }
             (
                 Self::Tcp {
@@ -118,9 +123,9 @@ pub(super) fn connect_unix(
     display: u16,
     screen: usize,
     authority: &LocalAuthority,
-) -> anyhow::Result<XCBConnection> {
-    let credentials = authority.for_connection(display);
-    let mut auth = if let Some((name, data)) = &credentials {
+) -> anyhow::Result<(XCBConnection, Option<OsString>)> {
+    let selection = authority.for_connection(display);
+    let mut auth = if let Some(((name, data), _)) = &selection {
         Some(XcbAuthInfo {
             namelen: name.to_bytes().len().try_into()?,
             name: name.as_ptr(),
@@ -146,7 +151,10 @@ pub(super) fn connect_unix(
         screen < connection.setup().roots.len(),
         "X11 screen {screen} does not exist"
     );
-    Ok(connection)
+    Ok((
+        connection,
+        selection.and_then(|(_, used_fallback)| used_fallback),
+    ))
 }
 
 #[repr(C)]

@@ -13,7 +13,10 @@ impl Xvfb {
         Self::start_with_args(screen, &["-ac", "-nolisten", "tcp"])
     }
 
-    pub(super) fn start_with_args(screen: &str, args: &[&str]) -> anyhow::Result<(Self, u16)> {
+    pub(in crate::linux) fn start_with_args(
+        screen: &str,
+        args: &[&str],
+    ) -> anyhow::Result<(Self, u16)> {
         let mut server = Self(
             Command::new("Xvfb")
                 .args(["-displayfd", "1", "-screen", "0", screen, "-noreset"])

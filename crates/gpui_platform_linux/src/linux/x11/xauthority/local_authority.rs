@@ -1,30 +1,75 @@
-use std::{io, path::Path};
+use std::{
+    env,
+    ffi::{OsStr, OsString},
+    io,
+    path::{Path, PathBuf},
+};
 
-use super::{AuthorityRecord, XDM_AUTH, lookup_local_record, wrap_xdm_authority, xdmcp_wrap};
+use super::{AuthoritySelection, XDM_AUTH, lookup_local_record, wrap_xdm_authority, xdmcp_wrap};
 
 pub(in crate::linux::x11) enum LocalAuthority {
-    Process,
-    Explicit(Option<AuthorityRecord>),
+    Process(Option<OsString>),
+    Explicit(Option<AuthoritySelection>),
 }
 
 impl LocalAuthority {
-    pub(in crate::linux::x11) fn resolve(display: u16, path: Option<&Path>) -> io::Result<Self> {
-        match path {
-            None => Ok(Self::Process),
-            Some(path) if path.as_os_str().is_empty() => Ok(Self::Explicit(None)),
-            Some(path) => lookup_local_record(display, Some(path)).map(Self::Explicit),
+    pub(in crate::linux::x11) fn resolve(
+        display: u16,
+        path: Option<&Path>,
+        hostname_override: Option<&OsStr>,
+    ) -> io::Result<Self> {
+        if path.is_some_and(|path| path.as_os_str().is_empty()) {
+            return Ok(Self::Explicit(None));
         }
+
+        let fallback_hostname = hostname_override
+            .map(OsStr::to_os_string)
+            .or_else(|| env::var_os("XAUTHLOCALHOSTNAME"))
+            .filter(|hostname| !hostname.is_empty());
+        Ok(match path {
+            Some(path) => Self::Explicit(lookup_local_record(
+                display,
+                Some(path),
+                fallback_hostname.as_deref(),
+            )?),
+            None if hostname_override.is_some() => {
+                // Inherited authority reads are best effort, as with libXau's default lookup.
+                let record = inherited_authority_path().and_then(|path| {
+                    lookup_local_record(display, Some(&path), fallback_hostname.as_deref())
+                        .unwrap_or_default()
+                });
+                Self::Explicit(record)
+            }
+            None => Self::Process(fallback_hostname),
+        })
     }
 
-    pub(in crate::linux::x11) fn for_connection(&self, display: u16) -> Option<AuthorityRecord> {
-        let (protocol, data) = match self {
-            Self::Process => lookup_local_record(display, None).ok()??,
-            Self::Explicit(record) => record.clone()?,
+    pub(in crate::linux::x11) fn for_connection(&self, display: u16) -> Option<AuthoritySelection> {
+        let ((protocol, data), used_fallback) = match self {
+            Self::Process(fallback_hostname) => {
+                lookup_local_record(display, None, fallback_hostname.as_deref()).ok()?
+            }
+            Self::Explicit(selection) => selection.clone(),
+        }?;
+        let data = if protocol == XDM_AUTH {
+            wrap_xdm_authority(xdmcp_wrap()?, &data)?.to_vec()
+        } else {
+            data
         };
-        if protocol == XDM_AUTH {
-            let credential = wrap_xdm_authority(xdmcp_wrap()?, &data)?;
-            return Some((protocol, credential.to_vec()));
-        }
-        Some((protocol, data))
+        Some(((protocol, data), used_fallback))
     }
+}
+
+fn inherited_authority_path() -> Option<PathBuf> {
+    if let Some(path) = env::var_os("XAUTHORITY") {
+        return (!path.is_empty()).then(|| path.into());
+    }
+
+    let mut home = env::var_os("HOME")?;
+    home.push(if home == "/" {
+        ".Xauthority"
+    } else {
+        "/.Xauthority"
+    });
+    Some(home.into())
 }

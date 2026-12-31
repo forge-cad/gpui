@@ -40,6 +40,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 - gpui_platform: Rename the platform backend and renderer crates: `gpui_macos`, `gpui_windows`, `gpui_linux`, `gpui_ios`, `gpui_web` and `gpui_apple` are now `gpui_platform_macos`, `gpui_platform_windows`, `gpui_platform_linux`, `gpui_platform_ios`, `gpui_platform_web` and `gpui_platform_apple`; `gpui_wgpu` and `gpui_d3d11` are now `gpui_renderer_wgpu` and `gpui_renderer_d3d11`; and `scheduler` is now `gpui_scheduler`. Update dependencies and `use` paths that name these crates directly. ([#284](https://github.com/zed-industries/gpui/pull/284))
 - gpui_platform_linux: Add `GraphicalEnvironment::x11_authority_file` for local X11 window and clipboard connections made with an application socket opener. Child processes receive the explicit `XAUTHORITY`, including an empty value. Set the field to `None` in existing struct literals to retain the process's authority selection.
+- gpui_platform_linux: Add `GraphicalEnvironment::x11_authority_hostname` to select an `XAUTHLOCALHOSTNAME` for local Unix X11 connections made with an application socket opener and for child processes. Use `None` to inherit the process setting or an empty value to clear it. An inherited empty value also disables the hostname fallback.
 
 ### Added
 
@@ -58,6 +59,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
+- gpui_platform_linux: Ignore unused X11 authority hostname fallbacks when sharing a clipboard on the same display.
 - gpui_platform_linux: Let local X11 servers decide whether to accept connections when the explicitly selected authority file is missing.
 - gpui_platform_linux: Recheck guarded Wayland opens before submitting their first buffer, including after rendering retries.
 - gpui: Return native window mapping errors to the caller and check guarded opens before showing a window on macOS and Windows.
