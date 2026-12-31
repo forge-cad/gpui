@@ -10,7 +10,7 @@ fn x11_authority_lookup_keeps_the_event_loop_responsive() {
         |cx| {
             Box::pin(async move {
                 let directory = tempfile::tempdir().unwrap();
-                let authority = directory.path().join("missing-authority");
+                let authority = directory.path().to_path_buf();
                 let environment = GraphicalEnvironment {
                     x11_display: Some("unix/:42".into()),
                     x11_authority_file: Some(authority.clone()),
